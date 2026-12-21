@@ -1,0 +1,402 @@
+import SwiftUI
+
+struct StatsView: View {
+    let onOpenTrashSummary: () -> Void
+    let onOpenBatchSize: () -> Void
+
+    @EnvironmentObject private var statsStore: StatsStore
+    @EnvironmentObject private var trashStore: PendingTrashStore
+    @EnvironmentObject private var seenStore: SeenHistoryStore
+    @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var photoService: PhotoLibraryService
+
+    @State private var showSettings: Bool = false
+
+    init(
+        onOpenTrashSummary: @escaping () -> Void,
+        onOpenBatchSize: @escaping () -> Void
+    ) {
+        self.onOpenTrashSummary = onOpenTrashSummary
+        self.onOpenBatchSize = onOpenBatchSize
+    }
+
+    var body: some View {
+        ZStack {
+            DesignTokens.canvasBackground
+                .ignoresSafeArea()
+
+            // Subtle indigo/purple ambient header glow matching obsidian aesthetic
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [
+                        DesignTokens.accentIndigo.opacity(0.28),
+                        Color(hex: 0x3D2E7E).opacity(0.14),
+                        Color.clear
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 290)
+                Spacer()
+            }
+            .ignoresSafeArea()
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerBar
+
+                    highlightCard
+
+                    categoryCardsRow
+
+                    freedSpaceCard
+
+                    footerNote
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 114)
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet()
+                .environmentObject(settingsStore)
+                .environmentObject(statsStore)
+                .environmentObject(seenStore)
+                .environmentObject(photoService)
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(alignment: .center) {
+            Text("使用统计")
+                .font(.system(size: 32, weight: .bold))
+                .foregroundColor(DesignTokens.textPrimary)
+
+            Spacer()
+
+            Button {
+                HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(.white)
+                    .glassCircle(size: 40)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("设置")
+        }
+        .padding(.top, 6)
+        .padding(.bottom, 4)
+    }
+
+    @ViewBuilder
+    private var highlightCard: some View {
+        if trashStore.count > 0 {
+            Button {
+                HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                onOpenTrashSummary()
+            } label: {
+                HStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(DesignTokens.destructiveRed.opacity(0.22))
+                            .frame(width: 46, height: 46)
+                        Image(systemName: "trash.fill")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundColor(DesignTokens.destructiveRed)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("待确认删除 \(trashStore.count) 项")
+                            .font(.system(size: 16.5, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundColor(.white)
+                        Text("预计释放 \(Formatters.formatBytes(trashStore.totalEstimatedBytes))")
+                            .font(.system(size: 13, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundColor(DesignTokens.freedLime)
+                    }
+
+                    Spacer()
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Color.white.opacity(0.72))
+                }
+                .padding(16)
+                .background(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    DesignTokens.accentIndigo.opacity(0.32),
+                                    Color(hex: 0x1A1B2E)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(DesignTokens.accentIndigo.opacity(0.45), lineWidth: 0.9)
+                )
+            }
+            .buttonStyle(.plain)
+        } else {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(DesignTokens.accentIndigo.opacity(0.24))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(DesignTokens.accentIndigo)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("拾光")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundColor(.white)
+                    Text("本地私密整理 · 已回顾 \(seenStore.count) 项")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(DesignTokens.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    onOpenBatchSize()
+                } label: {
+                    Text("调整每组数量")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .glassCapsule()
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(16)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                DesignTokens.accentIndigo.opacity(0.24),
+                                Color(hex: 0x171724)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(DesignTokens.accentIndigo.opacity(0.32), lineWidth: 0.85)
+            )
+        }
+    }
+
+    private var categoryCardsRow: some View {
+        HStack(spacing: 10) {
+            ForEach(StatBucket.allCases, id: \.self) { bucket in
+                categoryStatCard(for: bucket)
+            }
+        }
+    }
+
+    private func categoryStatCard(for bucket: StatBucket) -> some View {
+        let bucketStats = statsStore.stats[bucket]
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(bucket.displayName)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(DesignTokens.textPrimary)
+
+            Rectangle()
+                .fill(DesignTokens.subtleDivider)
+                .frame(height: 0.75)
+
+            VStack(alignment: .leading, spacing: 11) {
+                compactMetric(
+                    icon: "eye.fill",
+                    color: DesignTokens.accentBlue,
+                    label: "查看",
+                    value: "\(bucketStats.viewedCount)"
+                )
+
+                compactMetric(
+                    icon: "trash.fill",
+                    color: DesignTokens.destructiveRed,
+                    label: "删除",
+                    value: "\(bucketStats.deletedCount)"
+                )
+
+                compactMetric(
+                    icon: "internaldrive.fill",
+                    color: DesignTokens.freedLime,
+                    label: "清理",
+                    value: Formatters.formatBytes(bucketStats.freedBytes)
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 14)
+        .shiguangCard(cornerRadius: 18)
+    }
+
+    private func compactMetric(icon: String, color: Color, label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(color)
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(DesignTokens.textTertiary)
+            }
+
+            Text(value)
+                .font(.system(size: 15, weight: .bold))
+                .monospacedDigit()
+                .foregroundColor(DesignTokens.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+        }
+    }
+
+    private var freedSpaceCard: some View {
+        let stats = statsStore.stats
+        let photoFraction = stats.fraction(of: .photo)
+        let screenshotFraction = stats.fraction(of: .screenshot)
+        let videoFraction = stats.fraction(of: .video)
+
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center) {
+                Text("腾出空间")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(DesignTokens.textSecondary)
+
+                Spacer()
+
+                Text("已删除 \(stats.totalDeletedCount) 项")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundColor(DesignTokens.textTertiary)
+            }
+
+            Text(Formatters.formatBytes(stats.totalFreedBytes))
+                .font(.system(size: 40, weight: .bold))
+                .monospacedDigit()
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+
+            // Stacked horizontal rounded proportional bar
+            GeometryReader { geometry in
+                let totalWidth = max(0, geometry.size.width)
+                let spacing: CGFloat = 2
+                let segments: [(bucket: StatBucket, color: Color, fraction: Double)] = [
+                    (.photo, DesignTokens.accentBlue, photoFraction),
+                    (.screenshot, DesignTokens.destructiveRed, screenshotFraction),
+                    (.video, DesignTokens.freedLime, videoFraction)
+                ].filter { $0.fraction > 0 }
+                let widths = proportionalWidths(
+                    fractions: segments.map(\.fraction),
+                    totalWidth: totalWidth,
+                    spacing: spacing
+                )
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.08))
+
+                    if stats.totalFreedBytes > 0 && !segments.isEmpty {
+                        HStack(spacing: spacing) {
+                            ForEach(Array(segments.enumerated()), id: \.element.bucket) { index, segment in
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(segment.color)
+                                    .frame(width: widths[index])
+                            }
+                        }
+                        .clipShape(Capsule())
+                        .animation(
+                            .spring(response: 0.55, dampingFraction: 0.82),
+                            value: stats.totalFreedBytes
+                        )
+                    }
+                }
+            }
+            .frame(height: 12)
+
+            // Legend row
+            HStack(spacing: 14) {
+                legendItem(color: DesignTokens.accentBlue, title: "照片", fraction: photoFraction)
+                legendItem(color: DesignTokens.destructiveRed, title: "截屏", fraction: screenshotFraction)
+                legendItem(color: DesignTokens.freedLime, title: "视频", fraction: videoFraction)
+                Spacer(minLength: 0)
+            }
+
+            if stats.totalFreedBytes == 0 {
+                Text("整理并确认删除后，这里会展示各类型释放空间占比")
+                    .font(.system(size: 12))
+                    .foregroundColor(DesignTokens.textTertiary)
+            }
+        }
+        .padding(18)
+        .shiguangCard(cornerRadius: 20)
+    }
+
+    private func proportionalWidths(
+        fractions: [Double],
+        totalWidth: CGFloat,
+        spacing: CGFloat
+    ) -> [CGFloat] {
+        guard !fractions.isEmpty else { return [] }
+        let gapTotal = spacing * CGFloat(max(0, fractions.count - 1))
+        let available = max(0, totalWidth - gapTotal)
+        let fractionSum = fractions.reduce(0, +)
+        guard available > 0, fractionSum > 0 else {
+            return Array(repeating: 0, count: fractions.count)
+        }
+
+        let minSegment: CGFloat = min(6, available / CGFloat(fractions.count))
+        var widths = fractions.map { max(minSegment, available * CGFloat($0 / fractionSum)) }
+        let currentSum = widths.reduce(0, +)
+        if currentSum > available && currentSum > 0 {
+            let scale = available / currentSum
+            widths = widths.map { $0 * scale }
+        }
+        return widths
+    }
+
+    private func legendItem(color: Color, title: String, fraction: Double) -> some View {
+        let percent = Int((fraction * 100).rounded())
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 8, height: 8)
+            Text("\(title) \(percent)%")
+                .font(.system(size: 12, weight: .medium))
+                .monospacedDigit()
+                .foregroundColor(DesignTokens.textSecondary)
+                .lineLimit(1)
+        }
+    }
+
+    private var footerNote: some View {
+        Text("所有统计与回顾记录仅保存在本机，无广告、无联网上传")
+            .font(.system(size: 12))
+            .foregroundColor(DesignTokens.textTertiary)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 4)
+    }
+}

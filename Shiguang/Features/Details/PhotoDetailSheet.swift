@@ -1,0 +1,535 @@
+import CoreLocation
+import MapKit
+import Photos
+import SwiftUI
+
+struct PhotoDetailSheet: View {
+    let item: MediaItem
+    let onOpenSameDay: ((Date) -> Void)?
+
+    @EnvironmentObject private var photoService: PhotoLibraryService
+    @EnvironmentObject private var statsStore: StatsStore
+    @EnvironmentObject private var trashStore: PendingTrashStore
+    @EnvironmentObject private var settingsStore: SettingsStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var metadata: PhotoMetadata? = nil
+    @State private var resolvedLocation: ResolvedLocation? = nil
+    @State private var isLoadingMetadata: Bool = true
+    @State private var isResolvingLocation: Bool = false
+    @State private var region: MKCoordinateRegion = MKCoordinateRegion(
+        center: CLLocationCoordinate2D(latitude: 31.2304, longitude: 121.4737),
+        span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
+    )
+    @State private var pins: [LocationPin] = []
+    @State private var sameDayTarget: SameDayTarget? = nil
+
+    private struct LocationPin: Identifiable {
+        let id = UUID()
+        let coordinate: CLLocationCoordinate2D
+    }
+
+    private struct SameDayTarget: Identifiable {
+        let id = UUID()
+        let date: Date
+    }
+
+    init(item: MediaItem, onOpenSameDay: ((Date) -> Void)? = nil) {
+        self.item = item
+        self.onOpenSameDay = onOpenSameDay
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color(hex: 0x0E0E13)
+                .ignoresSafeArea()
+
+            // Soft ambient top glow
+            RadialGradient(
+                colors: [
+                    DesignTokens.accentIndigo.opacity(0.16),
+                    Color.clear
+                ],
+                center: .top,
+                startRadius: 10,
+                endRadius: 300
+            )
+            .ignoresSafeArea()
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 22) {
+                    dateHeroSection
+                    mediaInfoSection
+                    locationSection
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 26)
+                .padding(.bottom, 118)
+            }
+
+            bottomPinnedBar
+        }
+        .task(id: item.id) {
+            await loadDetails()
+        }
+        .sheet(item: $sameDayTarget) { target in
+            SameDayView(date: target.date)
+                .environmentObject(photoService)
+                .environmentObject(statsStore)
+                .environmentObject(trashStore)
+                .environmentObject(settingsStore)
+        }
+    }
+
+    private var dateHeroSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(metadata?.relativeDateText ?? item.relativeDateText)
+                .font(.system(size: 34, weight: .bold))
+                .foregroundColor(DesignTokens.textPrimary)
+
+            Text(metadata?.fullDateText ?? Formatters.formatFullDate(item.creationDate))
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundColor(DesignTokens.textSecondary)
+                .monospacedDigit()
+        }
+        .padding(.top, 4)
+    }
+
+    private var mediaInfoSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(item.isVideo ? "视频信息" : "相片信息")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(DesignTokens.textSecondary)
+
+                Spacer()
+
+                if isLoadingMetadata {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .scaleEffect(0.75)
+                            .tint(DesignTokens.textSecondary)
+                        Text("读取中...")
+                            .font(.system(size: 12))
+                            .foregroundColor(DesignTokens.textTertiary)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                if let deviceModel = metadata?.deviceModel, !deviceModel.isEmpty {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.white.opacity(0.08))
+                                .frame(width: 28, height: 28)
+                            Image(systemName: "camera.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(DesignTokens.textSecondary)
+                        }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("设备")
+                                .font(.system(size: 11))
+                                .foregroundColor(DesignTokens.textTertiary)
+                            Text(deviceModel)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundColor(DesignTokens.textPrimary)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                if hasAnyExifChip {
+                    exifChipRow
+                } else if !isLoadingMetadata && !item.isVideo {
+                    Text("暂无光圈、快门等相机拍摄参数")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(DesignTokens.textTertiary)
+                }
+
+                Rectangle()
+                    .fill(DesignTokens.subtleDivider)
+                    .frame(height: 0.75)
+
+                VStack(alignment: .leading, spacing: 11) {
+                    if let fileName = metadata?.fileName, !fileName.isEmpty {
+                        infoRow(label: "文件名", value: fileName)
+                    }
+
+                    infoRow(
+                        label: "分辨率",
+                        value: resolutionDisplayText
+                    )
+
+                    infoRow(
+                        label: "文件大小",
+                        value: fileSizeDisplayText
+                    )
+
+                    if item.isVideo || (metadata?.duration ?? 0) > 0 {
+                        let duration = metadata?.duration ?? item.duration
+                        infoRow(
+                            label: "时长",
+                            value: Formatters.formatDuration(duration)
+                        )
+                    }
+                }
+            }
+            .padding(16)
+            .shiguangCard(cornerRadius: 20, fill: Color(hex: 0x17171F))
+        }
+    }
+
+    private var hasAnyExifChip: Bool {
+        guard let meta = metadata else { return false }
+        return meta.aperture != nil || meta.shutterSpeed != nil || meta.iso != nil || meta.focalLength != nil
+    }
+
+    private var exifChipRow: some View {
+        HStack(spacing: 8) {
+            exifChip(title: "光圈", value: metadata?.aperture ?? "—")
+            exifChip(title: "快门", value: metadata?.shutterSpeed ?? "—")
+            exifChip(title: "感光度", value: metadata?.iso ?? "—")
+            exifChip(title: "焦距", value: metadata?.focalLength ?? "—")
+        }
+    }
+
+    private func exifChip(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(DesignTokens.textTertiary)
+                .lineLimit(1)
+
+            Text(value)
+                .font(.system(size: 12.5, weight: .bold))
+                .monospacedDigit()
+                .foregroundColor(value == "—" ? DesignTokens.textTertiary : DesignTokens.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(hex: 0x22222C))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.7)
+        )
+    }
+
+    private func infoRow(label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(Color.white.opacity(0.28))
+                    .frame(width: 4, height: 4)
+                Text(label)
+                    .font(.system(size: 13.5))
+                    .foregroundColor(DesignTokens.textSecondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Text(value)
+                .font(.system(size: 13.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundColor(DesignTokens.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private var resolutionDisplayText: String {
+        if let res = metadata?.resolutionText, !res.isEmpty {
+            return res
+        }
+        if item.pixelWidth > 0 && item.pixelHeight > 0 {
+            return "\(item.pixelWidth) × \(item.pixelHeight)"
+        }
+        return "未知"
+    }
+
+    private var fileSizeDisplayText: String {
+        if let meta = metadata, meta.fileSizeBytes > 0 {
+            return meta.fileSizeText
+        }
+        if item.estimatedBytes > 0 {
+            return Formatters.formatBytes(item.estimatedBytes)
+        }
+        if isLoadingMetadata {
+            return "读取中..."
+        }
+        return "未知"
+    }
+
+    private var activeCoordinate: CLLocationCoordinate2D? {
+        metadata?.coordinate ?? item.asset.location?.coordinate
+    }
+
+    private var activeAltitudeMeters: Double? {
+        if let metaAltitude = metadata?.altitudeMeters {
+            return metaAltitude
+        }
+        guard let assetLocation = item.asset.location, assetLocation.verticalAccuracy >= 0 else {
+            return nil
+        }
+        return assetLocation.altitude
+    }
+
+    private var locationSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("拍摄位置")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(DesignTokens.textSecondary)
+
+            if let coordinate = activeCoordinate {
+                VStack(alignment: .leading, spacing: 12) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Map(
+                            coordinateRegion: $region,
+                            interactionModes: [.pan, .zoom],
+                            annotationItems: pins
+                        ) { pin in
+                            MapAnnotation(coordinate: pin.coordinate) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(hex: 0x34D158).opacity(0.32))
+                                        .frame(width: 36, height: 36)
+                                        .blur(radius: 5)
+
+                                    Circle()
+                                        .fill(Color(hex: 0x34D158).opacity(0.22))
+                                        .frame(width: 24, height: 24)
+
+                                    Circle()
+                                        .fill(Color(hex: 0x34D158))
+                                        .frame(width: 14, height: 14)
+                                        .overlay(
+                                            Circle()
+                                                .stroke(Color.white, lineWidth: 2)
+                                        )
+                                        .shadow(color: Color(hex: 0x34D158).opacity(0.85), radius: 8)
+                                }
+                            }
+                        }
+                        .frame(height: 210)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                        )
+
+                        if let altitude = activeAltitudeMeters {
+                            HStack(spacing: 4) {
+                                Image(systemName: "mountain.2.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(Color(hex: 0x34D158))
+                                Text("海拔 \(Int(altitude.rounded())) m")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundColor(.white)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .glassCapsule()
+                            .padding(10)
+                        }
+                    }
+
+                    // Landmark (left) & Region (right)
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        if let resolved = resolvedLocation {
+                            Text(resolved.landmarkText ?? resolved.shortText)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundColor(DesignTokens.textPrimary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 6)
+
+                            if let regionText = resolved.regionText,
+                               regionText != (resolved.landmarkText ?? resolved.shortText) {
+                                Text(regionText)
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(DesignTokens.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                            }
+                        } else if isResolvingLocation {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .scaleEffect(0.75)
+                                    .tint(DesignTokens.textSecondary)
+                                Text("正在解析位置名称...")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(DesignTokens.textSecondary)
+                            }
+                            Spacer()
+                        } else {
+                            Text(formatCoordinate(coordinate))
+                                .font(.system(size: 13, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundColor(DesignTokens.textSecondary)
+                            Spacer()
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+                .padding(12)
+                .shiguangCard(cornerRadius: 20, fill: Color(hex: 0x17171F))
+            } else if isLoadingMetadata {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .scaleEffect(0.8)
+                        .tint(DesignTokens.textSecondary)
+                    Text("正在检查位置信息...")
+                        .font(.system(size: 13.5))
+                        .foregroundColor(DesignTokens.textSecondary)
+                    Spacer()
+                }
+                .padding(16)
+                .shiguangCard(cornerRadius: 18, fill: Color(hex: 0x17171F))
+            } else {
+                HStack(spacing: 10) {
+                    Image(systemName: "location.slash")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(DesignTokens.textTertiary)
+                    Text("未记录拍摄位置")
+                        .font(.system(size: 13.5))
+                        .foregroundColor(DesignTokens.textSecondary)
+                    Spacer()
+                }
+                .padding(16)
+                .shiguangCard(cornerRadius: 18, fill: Color(hex: 0x17171F))
+            }
+        }
+    }
+
+    private var bottomPinnedBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                dismiss()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .glassCapsule()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭详情")
+
+            if let date = metadata?.creationDate ?? item.creationDate {
+                Button {
+                    HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                    if let onOpenSameDay = onOpenSameDay {
+                        onOpenSameDay(date)
+                    } else {
+                        sameDayTarget = SameDayTarget(date: date)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("回到那天")
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .frame(height: 50)
+                    .glassCapsule()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("回到那天")
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 16)
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(hex: 0x0E0E13).opacity(0),
+                    Color(hex: 0x0E0E13).opacity(0.88),
+                    Color(hex: 0x0E0E13)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea(edges: .bottom)
+        )
+    }
+
+    private func formatCoordinate(_ coordinate: CLLocationCoordinate2D) -> String {
+        let latDir = coordinate.latitude >= 0 ? "N" : "S"
+        let lonDir = coordinate.longitude >= 0 ? "E" : "W"
+        return String(
+            format: "%.4f° %@, %.4f° %@",
+            abs(coordinate.latitude),
+            latDir,
+            abs(coordinate.longitude),
+            lonDir
+        )
+    }
+
+    private func loadDetails() async {
+        isLoadingMetadata = true
+        resolvedLocation = nil
+
+        let initialLocation = item.asset.location
+        if let initialLocation = initialLocation {
+            region = MKCoordinateRegion(
+                center: initialLocation.coordinate,
+                span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012)
+            )
+            pins = [LocationPin(coordinate: initialLocation.coordinate)]
+            isResolvingLocation = true
+        } else {
+            pins = []
+            isResolvingLocation = false
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor in
+                let loaded = await photoService.loadMetadata(for: item)
+                guard !Task.isCancelled else { return }
+
+                metadata = loaded
+                isLoadingMetadata = false
+
+                if initialLocation == nil, let coordinate = loaded.coordinate {
+                    region = MKCoordinateRegion(
+                        center: coordinate,
+                        span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012)
+                    )
+                    pins = [LocationPin(coordinate: coordinate)]
+
+                    isResolvingLocation = true
+                    let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+                    let resolved = await LocationGeocoderService.shared.resolve(location: location)
+                    guard !Task.isCancelled else { return }
+                    resolvedLocation = resolved
+                    isResolvingLocation = false
+                }
+            }
+
+            if let initialLocation = initialLocation {
+                group.addTask { @MainActor in
+                    let resolved = await LocationGeocoderService.shared.resolve(location: initialLocation)
+                    guard !Task.isCancelled else { return }
+                    resolvedLocation = resolved
+                    isResolvingLocation = false
+                }
+            }
+        }
+    }
+}

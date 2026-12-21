@@ -1,0 +1,12 @@
+# Xcode & build outputs
+build/
+DerivedData/
+*.xcarchive
+*.ipa
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+*.xcuserstate
+.swiftpm/
+.DS_Store
+Thumbs.db

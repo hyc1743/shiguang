@@ -1,0 +1,125 @@
+import SwiftUI
+
+enum AppTab: Int, CaseIterable, Hashable {
+    case photos = 0
+    case videos = 1
+    case stats = 2
+}
+
+struct RootView: View {
+    @EnvironmentObject private var photoService: PhotoLibraryService
+    @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var statsStore: StatsStore
+    @EnvironmentObject private var seenStore: SeenHistoryStore
+    @EnvironmentObject private var trashStore: PendingTrashStore
+
+    @State private var selectedTab: AppTab = .photos
+    @State private var isTabBarHidden: Bool = false
+    @State private var showBatchSummary: Bool = false
+    @State private var showBatchSizeSheet: Bool = false
+    @State private var batchSummarySource: String? = nil
+
+    var body: some View {
+        ZStack {
+            DesignTokens.canvasBackground
+                .ignoresSafeArea()
+
+            switch photoService.authorizationState {
+            case .notDetermined, .denied, .restricted:
+                PermissionView(state: photoService.authorizationState) {
+                    Task {
+                        await photoService.requestAuthorization()
+                    }
+                }
+            case .authorized, .limited:
+                mainTabContent
+            }
+        }
+        .task {
+            photoService.refreshAuthorizationStatus()
+            if photoService.authorizationState.canReadAssets {
+                AudioSessionService.configureAmbient()
+            }
+        }
+        .sheet(isPresented: $showBatchSummary) {
+            BatchSummaryView(
+                title: batchSummarySource ?? "待确认删除",
+                onConfirmSuccess: {
+                    showBatchSummary = false
+                },
+                onDismiss: {
+                    showBatchSummary = false
+                }
+            )
+            .environmentObject(photoService)
+            .environmentObject(statsStore)
+            .environmentObject(trashStore)
+            .environmentObject(settingsStore)
+        }
+        .sheet(isPresented: $showBatchSizeSheet) {
+            BatchSizeSheet()
+                .environmentObject(settingsStore)
+                .presentationDetents([.height(330)])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    private var mainTabContent: some View {
+        ZStack(alignment: .bottom) {
+            Group {
+                PhotosDeckView(
+                    isActiveTab: selectedTab == .photos,
+                    onImmersionChanged: { hidden in
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                            isTabBarHidden = hidden
+                        }
+                    },
+                    onOpenBatchSize: {
+                        showBatchSizeSheet = true
+                    },
+                    onOpenTrashSummary: { label in
+                        batchSummarySource = label
+                        showBatchSummary = true
+                    }
+                )
+                .opacity(selectedTab == .photos ? 1 : 0)
+                .allowsHitTesting(selectedTab == .photos)
+
+                VideoFeedView(
+                    isActiveTab: selectedTab == .videos,
+                    onOpenBatchSize: {
+                        showBatchSizeSheet = true
+                    },
+                    onOpenTrashSummary: { label in
+                        batchSummarySource = label
+                        showBatchSummary = true
+                    }
+                )
+                .opacity(selectedTab == .videos ? 1 : 0)
+                .allowsHitTesting(selectedTab == .videos)
+
+                StatsView(
+                    onOpenTrashSummary: {
+                        batchSummarySource = "待确认删除"
+                        showBatchSummary = true
+                    },
+                    onOpenBatchSize: {
+                        showBatchSizeSheet = true
+                    }
+                )
+                .opacity(selectedTab == .stats ? 1 : 0)
+                .allowsHitTesting(selectedTab == .stats)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if !isTabBarHidden {
+                FloatingTabBar(
+                    selectedTab: $selectedTab,
+                    pendingTrashCount: trashStore.count
+                )
+                .padding(.bottom, 10)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+    }
+}

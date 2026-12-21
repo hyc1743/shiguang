@@ -1,0 +1,418 @@
+import SwiftUI
+import UIKit
+
+struct SettingsSheet: View {
+    @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var statsStore: StatsStore
+    @EnvironmentObject private var seenStore: SeenHistoryStore
+    @EnvironmentObject private var photoService: PhotoLibraryService
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var showResetSeenAlert: Bool = false
+    @State private var showResetStatsAlert: Bool = false
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+    }
+
+    var body: some View {
+        ZStack {
+            DesignTokens.canvasBackground
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                headerBar
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        batchPaceSection
+                        interactionSection
+                        gestureGuideSection
+                        permissionAndRecordsSection
+                        aboutSection
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 36)
+                }
+            }
+        }
+        .onAppear {
+            photoService.refreshAuthorizationStatus()
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                photoService.refreshAuthorizationStatus()
+            }
+        }
+        .alert("重置已回顾记录？", isPresented: $showResetSeenAlert) {
+            Button("取消", role: .cancel) {}
+            Button("确认重置", role: .destructive) {
+                seenStore.reset()
+                HapticService.notification(.success, enabled: settingsStore.hapticsEnabled)
+            }
+        } message: {
+            Text("当前已记录 \(seenStore.count) 项。重置后，之前看过的照片和视频可能会再次优先出现。")
+        }
+        .alert("重置统计数据？", isPresented: $showResetStatsAlert) {
+            Button("取消", role: .cancel) {}
+            Button("确认重置", role: .destructive) {
+                statsStore.reset()
+                HapticService.notification(.success, enabled: settingsStore.hapticsEnabled)
+            }
+        } message: {
+            Text("将清空查看、删除和释放空间的累计统计，不会影响相册中的任何内容。")
+        }
+    }
+
+    private var headerBar: some View {
+        HStack {
+            Text("设置")
+                .font(.system(size: 24, weight: .bold))
+                .foregroundColor(DesignTokens.textPrimary)
+
+            Spacer()
+
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.white)
+                    .glassCircle(size: 36)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭设置")
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 10)
+    }
+
+    private var batchPaceSection: some View {
+        sectionContainer(title: "回顾节奏") {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("照片每组数量")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(DesignTokens.textPrimary)
+                    batchOptionRow(selection: $settingsStore.photoBatchSize)
+                }
+
+                Rectangle()
+                    .fill(DesignTokens.subtleDivider)
+                    .frame(height: 0.75)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("视频每组数量")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(DesignTokens.textPrimary)
+                    batchOptionRow(selection: $settingsStore.videoBatchSize)
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func batchOptionRow(selection: Binding<Int>) -> some View {
+        HStack(spacing: 6) {
+            ForEach(BatchSizeOption.allCases) { option in
+                let isSelected = selection.wrappedValue == option.rawValue
+                Button {
+                    guard !isSelected else { return }
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                        selection.wrappedValue = option.rawValue
+                    }
+                } label: {
+                    Text("\(option.rawValue)")
+                        .font(.system(size: 13.5, weight: isSelected ? .bold : .medium))
+                        .monospacedDigit()
+                        .foregroundColor(isSelected ? .white : DesignTokens.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? DesignTokens.accentIndigo : DesignTokens.surfaceElevated)
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.06),
+                                    lineWidth: 0.7
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var interactionSection: some View {
+        sectionContainer(title: "交互体验") {
+            VStack(spacing: 0) {
+                toggleRow(title: "触感反馈", icon: "waveform", isOn: $settingsStore.hapticsEnabled)
+                divider
+                toggleRow(title: "视频默认静音", icon: "speaker.slash.fill", isOn: $settingsStore.videoStartsMuted)
+                divider
+                toggleRow(title: "优先未回顾内容", icon: "sparkles", isOn: $settingsStore.prioritizeUnseen)
+                divider
+                toggleRow(title: "显示手势提示", icon: "hand.draw", isOn: $settingsStore.showGestureHints)
+            }
+        }
+    }
+
+    private func toggleRow(title: String, icon: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(DesignTokens.accentIndigo)
+                    .frame(width: 24)
+                Text(title)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(DesignTokens.textPrimary)
+            }
+        }
+        .tint(DesignTokens.accentIndigo)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var gestureGuideSection: some View {
+        sectionContainer(title: "手势指南") {
+            VStack(spacing: 0) {
+                gestureRow(icon: "arrow.up", color: DesignTokens.destructiveRed, title: "上滑删除", detail: "移入待删列表，二次确认后才删除")
+                divider
+                gestureRow(icon: "arrow.left", color: DesignTokens.accentBlue, title: "左滑跳过", detail: "保留当前照片并切换到下一张")
+                divider
+                gestureRow(icon: "arrow.right", color: DesignTokens.accentIndigo, title: "右滑返回", detail: "回到上一张重新查看")
+                divider
+                gestureRow(icon: "arrow.down", color: DesignTokens.freedLime, title: "下滑详情", detail: "查看拍摄参数、位置与回到那天")
+                divider
+                gestureRow(icon: "heart.fill", color: DesignTokens.favoriteRed, title: "双击收藏", detail: "快速标记或取消收藏心动瞬间")
+                divider
+                gestureRow(icon: "livephoto", color: Color(hex: 0xFFD166), title: "长按实况", detail: "按住即可播放实况照片动态效果")
+                divider
+                gestureRow(icon: "hand.tap", color: .white.opacity(0.85), title: "单击沉浸", detail: "进入纯净全屏预览，支持双指缩放")
+            }
+        }
+    }
+
+    private func gestureRow(icon: String, color: Color, title: String, detail: String) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(color.opacity(0.15))
+                    .frame(width: 30, height: 30)
+                Image(systemName: icon)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(color)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(DesignTokens.textPrimary)
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundColor(DesignTokens.textSecondary)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+    }
+
+    private var permissionAndRecordsSection: some View {
+        sectionContainer(title: "相册权限与记录") {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("当前权限")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(DesignTokens.textPrimary)
+                    Spacer()
+                    Text(authStatusText)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(authStatusColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(authStatusColor.opacity(0.15)))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+
+                divider
+
+                Button {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        openURL(url)
+                    }
+                } label: {
+                    HStack {
+                        Text("前往系统设置")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(DesignTokens.accentBlue)
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(DesignTokens.textTertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                divider
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已回顾记录")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(DesignTokens.textPrimary)
+                        Text("已回顾 \(seenStore.count) 项")
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                            .foregroundColor(DesignTokens.textTertiary)
+                    }
+                    Spacer()
+                    Button {
+                        showResetSeenAlert = true
+                    } label: {
+                        Text("重置已回顾记录")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(DesignTokens.destructiveRed)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(DesignTokens.destructiveRed.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                divider
+
+                HStack {
+                    Text("统计数据")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(DesignTokens.textPrimary)
+                    Spacer()
+                    Button {
+                        showResetStatsAlert = true
+                    } label: {
+                        Text("重置统计数据")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(DesignTokens.destructiveRed)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(DesignTokens.destructiveRed.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+        }
+    }
+
+    private var aboutSection: some View {
+        sectionContainer(title: "关于拾光") {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("应用名称")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(DesignTokens.textPrimary)
+                    Spacer()
+                    Text("拾光")
+                        .font(.system(size: 14.5))
+                        .foregroundColor(DesignTokens.textSecondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+
+                divider
+
+                HStack {
+                    Text("版本")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(DesignTokens.textPrimary)
+                    Spacer()
+                    Text(appVersion)
+                        .font(.system(size: 14.5))
+                        .monospacedDigit()
+                        .foregroundColor(DesignTokens.textSecondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+
+                divider
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("100% 本地运行 · 零广告 · 零内购")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(DesignTokens.freedLime)
+                    Text("所有回顾、统计与删除操作均在本机通过系统相册完成，绝不联网上传任何照片或视频。")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(DesignTokens.textSecondary)
+                        .lineSpacing(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+            }
+        }
+    }
+
+    private func sectionContainer<Content: View>(
+        title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundColor(DesignTokens.textSecondary)
+                .padding(.leading, 4)
+
+            content()
+                .shiguangCard(cornerRadius: 18)
+        }
+    }
+
+    private var divider: some View {
+        Rectangle()
+            .fill(DesignTokens.subtleDivider)
+            .frame(height: 0.75)
+            .padding(.leading, 16)
+    }
+
+    private var authStatusText: String {
+        switch photoService.authorizationState {
+        case .authorized:
+            return "完整访问"
+        case .limited:
+            return "部分照片"
+        case .notDetermined:
+            return "未授权"
+        case .denied:
+            return "已拒绝"
+        case .restricted:
+            return "受限制"
+        }
+    }
+
+    private var authStatusColor: Color {
+        switch photoService.authorizationState {
+        case .authorized:
+            return DesignTokens.freedLime
+        case .limited:
+            return Color(hex: 0xFFD166)
+        case .notDetermined, .denied, .restricted:
+            return DesignTokens.destructiveRed
+        }
+    }
+}

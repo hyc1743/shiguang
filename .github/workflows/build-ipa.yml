@@ -1,0 +1,143 @@
+name: Build & Release iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub release tag (e.g. v1.0.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          ls /Applications | grep -i xcode || true
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run unit tests on iOS Simulator
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devices in data.get('devices', {}).items():
+              m = re.search(r'iOS-(\d+)(?:-(\d+))?(?:-(\d+))?', runtime)
+              if not m:
+                  continue
+              ver = tuple(int(x) if x else 0 for x in m.groups())
+              for d in devices:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      candidates.append((ver, d.get('name', ''), d['udid']))
+          if not candidates:
+              sys.exit(0)
+          candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+          print(candidates[0][2])
+          ")
+          if [ -z "$SIM_ID" ]; then
+            echo "ERROR: No available iPhone Simulator found."
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "Using Simulator UDID: $SIM_ID"
+          xcodebuild test \
+            -project Shiguang.xcodeproj \
+            -scheme Shiguang \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Archive unsigned Release .app for iphoneos
+        run: |
+          xcodebuild archive \
+            -project Shiguang.xcodeproj \
+            -scheme Shiguang \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Shiguang.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER=""
+
+      - name: Package IPA (for self-signing)
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          rm -rf build/Payload build/*.ipa build/*.sha256
+          mkdir -p build/Payload
+          cp -R build/Shiguang.xcarchive/Products/Applications/Shiguang.app build/Payload/
+          # Remove any embedded provisioning profile or stale signature artifacts if present
+          rm -f build/Payload/Shiguang.app/embedded.mobileprovision
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" build/Payload/Shiguang.app/Info.plist)
+          if [ -n "$INPUT_RELEASE_TAG" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v${VERSION}"
+          fi
+          IPA_NAME="Shiguang-${TAG}.ipa"
+          (cd build && zip -qry "${IPA_NAME}" Payload)
+          (cd build && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
+          echo "IPA_PATH=build/${IPA_NAME}" >> "$GITHUB_ENV"
+          echo "SHA_PATH=build/${IPA_NAME}.sha256" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          ls -lh build/${IPA_NAME}
+          cat build/${IPA_NAME}.sha256
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Shiguang-IPA
+          path: |
+            ${{ env.IPA_PATH }}
+            ${{ env.SHA_PATH }}
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "拾光 Shiguang ${{ env.RELEASE_TAG }}"
+          generate_release_notes: false
+          body: |
+            ## 拾光 Shiguang ${{ env.RELEASE_TAG }}（未签名 IPA，供自签安装）
+
+            一款原生、简洁、流畅的 iOS 照片整理与随机回顾应用，灵感源自「去留」。
+
+            ### 安装说明
+            1. 下载下方 `${{ env.RELEASE_TAG }}` 对应的 `.ipa` 文件。
+            2. 使用你常用的自签工具（AltStore / SideStore / Sideloadly / Feather / ESign 等）签名并安装到 iPhone。
+            3. 系统要求：**iOS 16.0 及以上**（arm64）。
+            4. 所有照片与视频处理、统计数据均在本地完成，无广告、无内购、无联网上传。
+
+            ### 核心功能
+            - 🎴 **照片盲盒整理**：自适应氛围背景、卡片手势（上滑删除、左滑跳过、右滑上一张、下滑详情、双击收藏、长按播放实况、点击沉浸查看）
+            - 🎬 **短视频式视频回顾**：竖滑切换、自动循环播放、不打断后台音乐（ambient 混音）、可拖拽进度条、右侧快捷操作栏
+            - 📂 **分类筛选与每组数量**：照片 / 截屏 / 自拍 / 实况 / 动图，支持 `15 / 20 / 30 / 50 / 100` 每组数量配置
+            - 🗺️ **照片详情与「回到那天」**：EXIF 相机参数、文件信息、Apple 地图定位与海拔，一键查看同一天拍摄的所有回忆
+            - 🗑️ **安全回收站**：先标记后集中确认删除，支持单张挽回与撤销，最终移入系统「最近删除」（30 天可恢复）
+            - 📊 **使用统计与设置**：照片 / 截屏 / 视频查看数、删除数与释放空间统计、占比进度条、触感反馈与静音开关
+          files: |
+            ${{ env.IPA_PATH }}
+            ${{ env.SHA_PATH }}
