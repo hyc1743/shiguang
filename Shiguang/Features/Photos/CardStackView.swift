@@ -61,7 +61,7 @@ struct CardStackView: View {
     nonisolated static func backCardIndices(currentIndex: Int, count: Int, maxDepth: Int = 2) -> [Int] {
         guard count > 0, maxDepth > 0 else { return [] }
         let start = max(0, currentIndex + 1)
-        let end = min(count, max(0, currentIndex) + 1 + maxDepth)
+        let end = min(count, currentIndex + 1 + maxDepth)
         guard start < end else { return [] }
         return Array((start..<end).reversed())
     }
