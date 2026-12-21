@@ -225,12 +225,13 @@ final class PhotoLibraryService: ObservableObject {
         let result = PHAsset.fetchAssets(with: options)
         var items: [MediaItem] = []
         items.reserveCapacity(result.count)
+        let cache = fileSizeCache
         result.enumerateObjects { asset, _, _ in
             items.append(
                 MediaItem(
                     asset: asset,
                     category: Self.inferCategory(for: asset),
-                    estimatedBytes: fileSizeCache.value(for: asset.localIdentifier) ?? 0
+                    estimatedBytes: cache.value(for: asset.localIdentifier) ?? 0
                 )
             )
         }
