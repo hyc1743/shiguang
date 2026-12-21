@@ -99,6 +99,13 @@ jobs:
           IPA_NAME="Shiguang-${TAG}.ipa"
           (cd build && zip -qry "${IPA_NAME}" Payload)
           (cd build && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
+          echo "=== Verifying IPA bundle ==="
+          test -f "build/Payload/Shiguang.app/Shiguang"
+          test -f "build/Payload/Shiguang.app/Info.plist"
+          test -f "build/Payload/Shiguang.app/Assets.car"
+          file "build/Payload/Shiguang.app/Shiguang"
+          plutil -lint "build/Payload/Shiguang.app/Info.plist"
+          unzip -l "build/${IPA_NAME}"
           echo "IPA_PATH=build/${IPA_NAME}" >> "$GITHUB_ENV"
           echo "SHA_PATH=build/${IPA_NAME}.sha256" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"

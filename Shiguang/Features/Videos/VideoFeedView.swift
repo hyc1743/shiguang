@@ -1116,7 +1116,7 @@ struct VideoFeedView: View {
                 }
             }
             await MainActor.run {
-                favoriteInFlightIDs.remove(item.id)
+                _ = favoriteInFlightIDs.remove(item.id)
             }
         }
     }
