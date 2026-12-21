@@ -275,9 +275,9 @@ struct StatsView: View {
 
     private var freedSpaceCard: some View {
         let stats = statsStore.stats
-        let photoFraction = stats.fraction(of: .photo)
-        let screenshotFraction = stats.fraction(of: .screenshot)
-        let videoFraction = stats.fraction(of: .video)
+        let photoFraction = clampedFiniteFraction(stats.fraction(of: .photo))
+        let screenshotFraction = clampedFiniteFraction(stats.fraction(of: .screenshot))
+        let videoFraction = clampedFiniteFraction(stats.fraction(of: .video))
 
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center) {
@@ -355,21 +355,27 @@ struct StatsView: View {
         .shiguangCard(cornerRadius: 20)
     }
 
+    private func clampedFiniteFraction(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(1, max(0, value))
+    }
+
     private func proportionalWidths(
         fractions: [Double],
         totalWidth: CGFloat,
         spacing: CGFloat
     ) -> [CGFloat] {
-        guard !fractions.isEmpty else { return [] }
-        let gapTotal = spacing * CGFloat(max(0, fractions.count - 1))
+        guard totalWidth.isFinite, totalWidth > 0, !fractions.isEmpty else { return Array(repeating: 0, count: fractions.count) }
+        let safeFractions = fractions.map(clampedFiniteFraction)
+        let gapTotal = spacing * CGFloat(max(0, safeFractions.count - 1))
         let available = max(0, totalWidth - gapTotal)
-        let fractionSum = fractions.reduce(0, +)
-        guard available > 0, fractionSum > 0 else {
-            return Array(repeating: 0, count: fractions.count)
+        let fractionSum = safeFractions.reduce(0, +)
+        guard available > 0, fractionSum.isFinite, fractionSum > 0 else {
+            return Array(repeating: 0, count: safeFractions.count)
         }
 
-        let minSegment: CGFloat = min(6, available / CGFloat(fractions.count))
-        var widths = fractions.map { max(minSegment, available * CGFloat($0 / fractionSum)) }
+        let minSegment: CGFloat = min(6, available / CGFloat(safeFractions.count))
+        var widths = safeFractions.map { max(minSegment, available * CGFloat($0 / fractionSum)) }
         let currentSum = widths.reduce(0, +)
         if currentSum > available && currentSum > 0 {
             let scale = available / currentSum
@@ -379,7 +385,8 @@ struct StatsView: View {
     }
 
     private func legendItem(color: Color, title: String, fraction: Double) -> some View {
-        let percent = Int((fraction * 100).rounded())
+        let safeFraction = clampedFiniteFraction(fraction)
+        let percent = Int((safeFraction * 100).rounded())
         return HStack(spacing: 5) {
             Circle()
                 .fill(color)
@@ -389,6 +396,7 @@ struct StatsView: View {
                 .monospacedDigit()
                 .foregroundColor(DesignTokens.textSecondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
     }
 

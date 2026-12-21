@@ -53,9 +53,11 @@ struct FloatingTabBar: View {
                         Text(item.title)
                             .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                     .foregroundColor(isSelected ? .white : Color.white.opacity(0.55))
-                    .frame(width: 84, height: 50)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .padding(.vertical, 2)
                     .background {
                         if isSelected {
                             Capsule()
@@ -95,6 +97,7 @@ struct FloatingTabBar: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 6)
+        .frame(maxWidth: 300)
         .background {
             ZStack {
                 Capsule()

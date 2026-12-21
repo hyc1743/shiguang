@@ -5,19 +5,27 @@ actor LocationGeocoderService {
     static let shared = LocationGeocoderService()
 
     private var cache: [String: ResolvedLocation] = [:]
+    private var negativeCache: [String: Date] = [:]
     private var inFlight: [String: Task<ResolvedLocation?, Never>] = [:]
     private var lastRequestDate: Date?
-    private let minInterval: TimeInterval = 0.3
+    private let minInterval: TimeInterval = 1.2
+    private let negativeCacheTTL: TimeInterval = 60.0
     private let preferredLocale = Locale(identifier: "zh_CN")
 
     func resolve(location: CLLocation?) async -> ResolvedLocation? {
-        guard let location else { return nil }
+        guard !Task.isCancelled, let location else { return nil }
         let coord = location.coordinate
         guard CLLocationCoordinate2DIsValid(coord) else { return nil }
 
         let key = Self.cacheKey(for: coord)
         if let cached = cache[key] {
             return cached
+        }
+        if let expiry = negativeCache[key] {
+            if expiry > Date() {
+                return nil
+            }
+            negativeCache.removeValue(forKey: key)
         }
         if let existingTask = inFlight[key] {
             return await existingTask.value
@@ -34,16 +42,26 @@ actor LocationGeocoderService {
     }
 
     private func performGeocode(for location: CLLocation, key: String) async -> ResolvedLocation? {
-        let now = Date()
-        let earliestNext = (lastRequestDate ?? .distantPast).addingTimeInterval(minInterval)
-        let scheduled = max(now, earliestNext)
-        lastRequestDate = scheduled
+        guard !Task.isCancelled else { return nil }
 
-        let delay = scheduled.timeIntervalSince(now)
-        if delay > 0 {
-            let waitNanos = UInt64(delay * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: waitNanos)
+        let now = Date()
+        if let last = lastRequestDate, last.timeIntervalSince(now) > 30 {
+            lastRequestDate = nil
         }
+        let earliestNext = (lastRequestDate ?? .distantPast).addingTimeInterval(minInterval)
+        let rawDelay = earliestNext.timeIntervalSince(now)
+        let delay = min(max(0, rawDelay), minInterval * 5)
+        lastRequestDate = now.addingTimeInterval(delay)
+
+        if delay > 0 {
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch {
+                return nil
+            }
+        }
+
+        guard !Task.isCancelled else { return nil }
 
         do {
             let geocoder = CLGeocoder()
@@ -53,11 +71,16 @@ actor LocationGeocoderService {
             )
             guard let placemark = placemarks.first,
                   let resolved = Self.buildResolvedLocation(from: placemark) else {
+                negativeCache[key] = Date().addingTimeInterval(negativeCacheTTL)
                 return nil
             }
+            negativeCache.removeValue(forKey: key)
             cache[key] = resolved
             return resolved
+        } catch is CancellationError {
+            return nil
         } catch {
+            negativeCache[key] = Date().addingTimeInterval(negativeCacheTTL)
             return nil
         }
     }

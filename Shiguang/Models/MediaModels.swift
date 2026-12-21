@@ -316,22 +316,37 @@ struct CleanupStats: Codable, Equatable {
         }
     }
 
+    private static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? Int64.max : sum
+    }
+
+    private static func saturatingAdd(_ lhs: Int, _ rhs: Int) -> Int {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? Int.max : sum
+    }
+
     var totalFreedBytes: Int64 {
-        photo.freedBytes + screenshot.freedBytes + video.freedBytes
+        let first = Self.saturatingAdd(max(0, photo.freedBytes), max(0, screenshot.freedBytes))
+        return Self.saturatingAdd(first, max(0, video.freedBytes))
     }
 
     var totalDeletedCount: Int {
-        photo.deletedCount + screenshot.deletedCount + video.deletedCount
+        let first = Self.saturatingAdd(max(0, photo.deletedCount), max(0, screenshot.deletedCount))
+        return Self.saturatingAdd(first, max(0, video.deletedCount))
     }
 
     var totalViewedCount: Int {
-        photo.viewedCount + screenshot.viewedCount + video.viewedCount
+        let first = Self.saturatingAdd(max(0, photo.viewedCount), max(0, screenshot.viewedCount))
+        return Self.saturatingAdd(first, max(0, video.viewedCount))
     }
 
     func fraction(of bucket: StatBucket) -> Double {
         let total = totalFreedBytes
         guard total > 0 else { return 0 }
-        return Double(max(0, self[bucket].freedBytes)) / Double(total)
+        let ratio = Double(max(0, self[bucket].freedBytes)) / Double(total)
+        guard ratio.isFinite else { return 0 }
+        return min(1, max(0, ratio))
     }
 }
 
@@ -378,7 +393,9 @@ struct Formatters {
 
     static func formatRelativeDate(_ date: Date?, now: Date = Date()) -> String {
         guard let date else { return "未知时间" }
-        let elapsed = max(0, now.timeIntervalSince(date))
+        let rawElapsed = now.timeIntervalSince(date)
+        guard rawElapsed.isFinite else { return "未知时间" }
+        let elapsed = max(0, rawElapsed)
 
         if elapsed < 60 {
             return "刚刚"
@@ -392,7 +409,11 @@ struct Formatters {
             return "\(hours) 小时前"
         }
 
-        let days = Int(elapsed / 86_400)
+        let rawDays = elapsed / 86_400
+        guard rawDays.isFinite, rawDays < Double(Int.max / 2) else {
+            return "很久以前"
+        }
+        let days = Int(rawDays)
         if days == 1 {
             return "昨天"
         }
@@ -423,7 +444,8 @@ struct Formatters {
 
     static func formatDuration(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite else { return "0:00" }
-        let totalSeconds = Int(max(0, seconds).rounded(.down))
+        let clamped = min(max(0, seconds), Double(Int.max / 2))
+        let totalSeconds = Int(clamped.rounded(.down))
         let hours = totalSeconds / 3_600
         let minutes = (totalSeconds % 3_600) / 60
         let secs = totalSeconds % 60
@@ -437,7 +459,11 @@ struct Formatters {
     static func formatShutterSpeed(_ value: Double) -> String {
         guard value.isFinite, value > 0 else { return "--" }
         if value < 1.0 {
-            let denominator = max(1, Int((1.0 / value).rounded()))
+            let reciprocal = 1.0 / value
+            if !reciprocal.isFinite || reciprocal > 1_000_000 {
+                return "< 1/1000000 s"
+            }
+            let denominator = max(1, Int(reciprocal.rounded()))
             if denominator == 1 {
                 return "1.0 s"
             }

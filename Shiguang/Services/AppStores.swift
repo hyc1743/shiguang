@@ -172,6 +172,17 @@ final class SeenHistoryStore: ObservableObject {
     @Published private(set) var seenIDs: Set<String>
 
     private let defaults: UserDefaults
+    private let persistenceQueue = DispatchQueue(
+        label: "io.github.hyc1743.shiguang.seenHistory.persistence",
+        qos: .utility
+    )
+    private let generationBox = PersistenceGenerationBox()
+    private var pendingPersistTask: Task<Void, Never>?
+    private var hasPendingPersist = false
+
+    private var shouldDebouncePersistence: Bool {
+        defaults === UserDefaults.standard
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -190,7 +201,7 @@ final class SeenHistoryStore: ObservableObject {
     func markSeen(_ id: String) {
         guard !id.isEmpty else { return }
         if seenIDs.insert(id).inserted {
-            persist()
+            requestPersist()
         }
     }
 
@@ -202,19 +213,89 @@ final class SeenHistoryStore: ObservableObject {
             }
         }
         if didChange {
-            persist()
+            requestPersist()
         }
+    }
+
+    func flushPendingPersistence() {
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
+        guard hasPendingPersist else { return }
+        hasPendingPersist = false
+        persistSynchronously()
     }
 
     func reset() {
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
+        hasPendingPersist = false
         seenIDs = []
-        persist()
+        persistSynchronously()
     }
 
-    private func persist() {
-        if let data = try? JSONEncoder().encode(Array(seenIDs)) {
-            defaults.set(data, forKey: Self.storageKey)
+    private func requestPersist() {
+        guard shouldDebouncePersistence else {
+            persistSynchronously()
+            return
         }
+        hasPendingPersist = true
+        guard pendingPersistTask == nil else { return }
+        pendingPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.pendingPersistTask = nil
+            guard self.hasPendingPersist else { return }
+            self.hasPendingPersist = false
+            self.persistAsynchronously()
+        }
+    }
+
+    private func persistAsynchronously() {
+        let snapshot = Array(seenIDs)
+        let targetDefaults = defaults
+        let generation = generationBox.next()
+        let box = generationBox
+        persistenceQueue.async {
+            guard box.isLatest(generation),
+                  let data = try? JSONEncoder().encode(snapshot) else {
+                return
+            }
+            if box.isLatest(generation) {
+                targetDefaults.set(data, forKey: Self.storageKey)
+            }
+        }
+    }
+
+    private func persistSynchronously() {
+        let snapshot = Array(seenIDs)
+        let targetDefaults = defaults
+        let generation = generationBox.next()
+        let box = generationBox
+        persistenceQueue.sync {
+            guard let data = try? JSONEncoder().encode(snapshot),
+                  box.isLatest(generation) else {
+                return
+            }
+            targetDefaults.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
+private final class PersistenceGenerationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: UInt64 = 0
+
+    func next() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        current &+= 1
+        return current
+    }
+
+    func isLatest(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return current == generation
     }
 }
 

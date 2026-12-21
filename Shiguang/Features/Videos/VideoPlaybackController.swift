@@ -1,10 +1,11 @@
 import AVFoundation
 import Combine
+import CoreGraphics
 import Foundation
 import Photos
 
 /// Manages a single active AVPlayer with deterministic teardown, seamless looping,
-/// coalesced seeking, ambient audio configuration, and stale-request protection.
+/// coalesced seeking, ambient audio configuration, interruption handling, and stale-request protection.
 @MainActor
 final class VideoPlaybackController: ObservableObject {
     @Published private(set) var activeAssetID: String?
@@ -20,6 +21,7 @@ final class VideoPlaybackController: ObservableObject {
     @Published private(set) var progress: Double = 0
     @Published private(set) var currentTime: TimeInterval = 0
     @Published private(set) var duration: TimeInterval = 0
+    @Published private(set) var activeDisplayAspectRatio: CGFloat? = nil
 
     private var generation: UInt64 = 0
     private var prefetchGeneration: UInt64 = 0
@@ -29,6 +31,7 @@ final class VideoPlaybackController: ObservableObject {
     private nonisolated let cleanup = PlaybackCleanupBox()
 
     private var canAutoPlay: Bool = false
+    private var isInterruptedByAudioSession: Bool = false
     private var wasPlayingBeforeScrub: Bool = false
     private var isSeekInFlight: Bool = false
     private var seekGeneration: UInt64 = 0
@@ -64,6 +67,7 @@ final class VideoPlaybackController: ObservableObject {
         guard player != nil, !loadFailed else { return }
         if isPausedByUser {
             isPausedByUser = false
+            isInterruptedByAudioSession = false
             resumeIfAppropriate()
         } else {
             isPausedByUser = true
@@ -74,6 +78,14 @@ final class VideoPlaybackController: ObservableObject {
     /// Immediately pauses current playback while a page transition animation plays.
     func pauseForTransition() {
         pausePlayerOnly()
+    }
+
+    /// Cancels an interrupted scrub gesture cleanly so playback state never freezes.
+    func cancelScrubbing() {
+        guard isScrubbing || wasPlayingBeforeScrub else { return }
+        isScrubbing = false
+        wasPlayingBeforeScrub = false
+        pendingSeekTime = nil
     }
 
     /// Loads and plays the given video item, cancelling and releasing any previous player immediately.
@@ -96,16 +108,19 @@ final class VideoPlaybackController: ObservableObject {
         teardownActivePlayer()
 
         activeAssetID = item.id
+        activeDisplayAspectRatio = nil
         isLoading = true
         isBuffering = false
         loadFailed = false
         isReadyToPlay = false
         isPlaying = false
         isPausedByUser = false
+        isInterruptedByAudioSession = false
         isScrubbing = false
+        wasPlayingBeforeScrub = false
         progress = 0
         currentTime = 0
-        duration = max(0, item.duration)
+        duration = Self.sanitizedSeconds(item.duration)
         isSeekInFlight = false
         pendingSeekTime = nil
 
@@ -188,13 +203,16 @@ final class VideoPlaybackController: ObservableObject {
         player?.replaceCurrentItem(with: nil)
         player = nil
         activeAssetID = nil
+        activeDisplayAspectRatio = nil
         isLoading = false
         isBuffering = false
         loadFailed = false
         isReadyToPlay = false
         isPlaying = false
         isPausedByUser = false
+        isInterruptedByAudioSession = false
         isScrubbing = false
+        wasPlayingBeforeScrub = false
         progress = 0
         currentTime = 0
         duration = 0
@@ -205,32 +223,44 @@ final class VideoPlaybackController: ObservableObject {
     // MARK: - Scrubbing
 
     func beginScrubbing() {
-        guard player != nil, duration > 0 else { return }
+        guard player != nil, !loadFailed, duration.isFinite, duration > 0 else { return }
         if !isScrubbing {
-            wasPlayingBeforeScrub = canAutoPlay && !isPausedByUser
+            wasPlayingBeforeScrub = canAutoPlay && !isPausedByUser && !isInterruptedByAudioSession
             isScrubbing = true
             pausePlayerOnly()
         }
     }
 
     func updateScrubbing(progress newProgress: Double) {
-        guard duration > 0 else { return }
+        guard player != nil, !loadFailed, duration.isFinite, duration > 0, newProgress.isFinite else { return }
         let clamped = min(max(newProgress, 0), 1)
-        progress = clamped
         let seconds = clamped * duration
+        guard seconds.isFinite, seconds >= 0 else { return }
+        progress = clamped
         currentTime = seconds
         let target = CMTime(seconds: seconds, preferredTimescale: 600)
+        guard target.isNumeric else { return }
         enqueueSeek(to: target, resumeOnFinish: false)
     }
 
     func endScrubbing(finalProgress: Double) {
-        guard duration > 0 else {
+        guard duration.isFinite, duration > 0 else {
             isScrubbing = false
+            wasPlayingBeforeScrub = false
+            pendingSeekTime = nil
             return
         }
-        let clamped = min(max(finalProgress, 0), 1)
-        progress = clamped
+        let safeInput = finalProgress.isFinite ? finalProgress : (progress.isFinite ? progress : 0)
+        let clamped = min(max(safeInput, 0), 1)
         let seconds = clamped * duration
+        guard seconds.isFinite, seconds >= 0 else {
+            isScrubbing = false
+            wasPlayingBeforeScrub = false
+            pendingSeekTime = nil
+            return
+        }
+
+        progress = clamped
         currentTime = seconds
         let shouldResume = wasPlayingBeforeScrub
         isScrubbing = false
@@ -238,7 +268,7 @@ final class VideoPlaybackController: ObservableObject {
 
         let target = CMTime(seconds: seconds, preferredTimescale: 600)
         pendingSeekTime = nil
-        guard let player else { return }
+        guard target.isNumeric, let player, !loadFailed else { return }
         seekGeneration &+= 1
         let currentSeekGen = seekGeneration
         isSeekInFlight = true
@@ -254,7 +284,7 @@ final class VideoPlaybackController: ObservableObject {
                     self.enqueueSeek(to: pending, resumeOnFinish: shouldResume && finished)
                     return
                 }
-                if shouldResume && finished && self.canAutoPlay && !self.isPausedByUser && !self.isScrubbing {
+                if shouldResume && finished && self.canAutoPlay && !self.isPausedByUser && !self.isInterruptedByAudioSession && !self.isScrubbing && !self.loadFailed {
                     AudioSessionService.configureAmbient()
                     self.player?.isMuted = self.isMuted
                     self.player?.play()
@@ -280,8 +310,9 @@ final class VideoPlaybackController: ObservableObject {
 
         player = newPlayer
 
-        if fallbackDuration > 0 {
-            duration = fallbackDuration
+        let validFallback = Self.sanitizedSeconds(fallbackDuration)
+        if validFallback > 0 {
+            duration = validFallback
         }
 
         // Observe item status (readyToPlay / failed).
@@ -293,13 +324,13 @@ final class VideoPlaybackController: ObservableObject {
 
                 switch item.status {
                 case .readyToPlay:
-                    let seconds = item.duration.seconds
-                    if seconds.isFinite && seconds > 0 {
+                    if let seconds = Self.sanitizedDuration(from: item.duration) {
                         self.duration = seconds
                     }
                     self.isReadyToPlay = true
                     self.isLoading = false
                     self.loadFailed = false
+                    self.resolveDisplayAspectRatio(for: item, expectedGeneration: expectedGeneration)
                     self.resumeIfAppropriate()
                 case .failed:
                     self.isLoading = false
@@ -327,7 +358,7 @@ final class VideoPlaybackController: ObservableObject {
                     self.isBuffering = false
                     self.isPlaying = true
                 case .waitingToPlayAtSpecifiedRate:
-                    self.isBuffering = self.canAutoPlay && !self.isPausedByUser && !self.isScrubbing
+                    self.isBuffering = self.canAutoPlay && !self.isPausedByUser && !self.isInterruptedByAudioSession && !self.isScrubbing
                 case .paused:
                     self.isBuffering = false
                     self.isPlaying = false
@@ -337,7 +368,7 @@ final class VideoPlaybackController: ObservableObject {
             }
         }
 
-        // Observe end-of-item for seamless looping.
+        // Observe end-of-item for seamless looping (guarded against corrupt/0s clips and scrub seeks).
         let itemEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: playerItem,
@@ -350,21 +381,88 @@ final class VideoPlaybackController: ObservableObject {
                       currentPlayer === newPlayer,
                       self.canAutoPlay,
                       !self.isPausedByUser,
-                      !self.isScrubbing else { return }
+                      !self.isInterruptedByAudioSession,
+                      !self.isScrubbing,
+                      !self.loadFailed else { return }
+
+                let itemDuration = Self.sanitizedDuration(from: currentPlayer.currentItem?.duration ?? .invalid) ?? self.duration
+                guard itemDuration.isFinite, itemDuration >= 0.1 else {
+                    self.isPlaying = false
+                    return
+                }
+
+                self.pendingSeekTime = nil
+                self.seekGeneration &+= 1
+                let loopSeekGen = self.seekGeneration
+                self.isSeekInFlight = true
 
                 currentPlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
                     Task { @MainActor [weak self] in
                         guard let self,
-                              finished,
                               self.generation == expectedGeneration,
+                              self.seekGeneration == loopSeekGen else { return }
+                        self.isSeekInFlight = false
+                        guard finished,
                               self.canAutoPlay,
                               !self.isPausedByUser,
-                              !self.isScrubbing else { return }
+                              !self.isInterruptedByAudioSession,
+                              !self.isScrubbing,
+                              !self.loadFailed else { return }
                         AudioSessionService.configureAmbient()
                         self.player?.isMuted = self.isMuted
                         self.player?.play()
                         self.isPlaying = true
                     }
+                }
+            }
+        }
+
+        // Observe mid-stream playback failure (e.g. cellular drop on iCloud stream).
+        let itemFailedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { [weak self, weak newPlayer] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.generation == expectedGeneration,
+                      self.player === newPlayer else { return }
+                self.isLoading = false
+                self.isBuffering = false
+                self.isPlaying = false
+                self.loadFailed = true
+            }
+        }
+
+        // Observe audio session interruptions (phone call, alarm, Siri).
+        let audioInterruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self, weak newPlayer] notification in
+            let userInfo = notification.userInfo
+            let rawType = userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let rawOptions = userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.generation == expectedGeneration,
+                      self.player === newPlayer,
+                      let rawType,
+                      let interruptionType = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+
+                switch interruptionType {
+                case .began:
+                    self.isInterruptedByAudioSession = true
+                    self.pausePlayerOnly()
+                case .ended:
+                    self.isInterruptedByAudioSession = false
+                    let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions ?? 0)
+                    if options.contains(.shouldResume) {
+                        self.resumeIfAppropriate()
+                    }
+                @unknown default:
+                    break
                 }
             }
         }
@@ -377,18 +475,22 @@ final class VideoPlaybackController: ObservableObject {
                       self.generation == expectedGeneration,
                       self.player === newPlayer,
                       !self.isScrubbing,
-                      !self.isSeekInFlight else { return }
+                      !self.isSeekInFlight,
+                      time.isNumeric else { return }
 
                 let seconds = time.seconds
                 guard seconds.isFinite && seconds >= 0 else { return }
                 self.currentTime = seconds
 
-                if let itemSeconds = newPlayer?.currentItem?.duration.seconds,
-                   itemSeconds.isFinite && itemSeconds > 0 {
+                if let itemTime = newPlayer?.currentItem?.duration,
+                   let itemSeconds = Self.sanitizedDuration(from: itemTime) {
                     self.duration = itemSeconds
                 }
-                if self.duration > 0 {
-                    self.progress = min(max(seconds / self.duration, 0), 1)
+                if self.duration.isFinite && self.duration > 0 {
+                    let ratio = seconds / self.duration
+                    if ratio.isFinite {
+                        self.progress = min(max(ratio, 0), 1)
+                    }
                 }
             }
         }
@@ -397,19 +499,45 @@ final class VideoPlaybackController: ObservableObject {
             player: newPlayer,
             timeObserverToken: periodicToken,
             endObserver: itemEndObserver,
+            failedToEndObserver: itemFailedObserver,
+            interruptionObserver: audioInterruptionObserver,
             itemStatusObservation: statusObservation,
             timeControlObservation: controlObservation
         )
 
-        if canAutoPlay && !isPausedByUser && !isScrubbing {
+        if canAutoPlay && !isPausedByUser && !isInterruptedByAudioSession && !isScrubbing {
             AudioSessionService.configureAmbient()
             newPlayer.isMuted = isMuted
             newPlayer.play()
         }
     }
 
+    private func resolveDisplayAspectRatio(for item: AVPlayerItem, expectedGeneration: UInt64) {
+        let asset = item.asset
+        let aspectTask = Task { [weak self] in
+            guard let tracks = try? await asset.loadTracks(withMediaType: .video),
+                  let track = tracks.first,
+                  let naturalSize = try? await track.load(.naturalSize),
+                  let transform = try? await track.load(.preferredTransform),
+                  !Task.isCancelled else { return }
+
+            let transformed = naturalSize.applying(transform)
+            let w = abs(transformed.width)
+            let h = abs(transformed.height)
+            guard w.isFinite, h.isFinite, w > 0, h > 0 else { return }
+            let ratio = w / h
+            guard ratio.isFinite, ratio > 0 else { return }
+
+            await MainActor.run {
+                guard let self, self.generation == expectedGeneration else { return }
+                self.activeDisplayAspectRatio = ratio
+            }
+        }
+        cleanup.setAspectTask(aspectTask)
+    }
+
     private func resumeIfAppropriate() {
-        guard canAutoPlay, !isPausedByUser, !isScrubbing, !loadFailed, let player else { return }
+        guard canAutoPlay, !isPausedByUser, !isInterruptedByAudioSession, !isScrubbing, !loadFailed, let player else { return }
         AudioSessionService.configureAmbient()
         player.isMuted = isMuted
         player.play()
@@ -425,7 +553,7 @@ final class VideoPlaybackController: ObservableObject {
     }
 
     private func enqueueSeek(to target: CMTime, resumeOnFinish: Bool) {
-        guard let player else { return }
+        guard target.isNumeric, let player, !loadFailed else { return }
         if isSeekInFlight {
             pendingSeekTime = target
             return
@@ -443,7 +571,7 @@ final class VideoPlaybackController: ObservableObject {
                 if let pending = self.pendingSeekTime {
                     self.pendingSeekTime = nil
                     self.enqueueSeek(to: pending, resumeOnFinish: resumeOnFinish)
-                } else if resumeOnFinish && self.canAutoPlay && !self.isPausedByUser && !self.isScrubbing {
+                } else if resumeOnFinish && self.canAutoPlay && !self.isPausedByUser && !self.isInterruptedByAudioSession && !self.isScrubbing && !self.loadFailed {
                     AudioSessionService.configureAmbient()
                     self.player?.isMuted = self.isMuted
                     self.player?.play()
@@ -461,6 +589,18 @@ final class VideoPlaybackController: ObservableObject {
         player?.replaceCurrentItem(with: nil)
         player = nil
     }
+
+    private static func sanitizedSeconds(_ value: TimeInterval) -> TimeInterval {
+        guard value.isFinite, value > 0 else { return 0 }
+        return value
+    }
+
+    private static func sanitizedDuration(from time: CMTime) -> TimeInterval? {
+        guard time.isNumeric else { return nil }
+        let seconds = time.seconds
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        return seconds
+    }
 }
 
 /// Non-isolated lock-protected box so `VideoPlaybackController.deinit` can release
@@ -469,9 +609,12 @@ private final class PlaybackCleanupBox {
     private let lock = NSLock()
     private var loadTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
+    private var aspectTask: Task<Void, Never>?
     private var timeObserverToken: Any?
     private weak var observedPlayer: AVPlayer?
     private var endObserver: NSObjectProtocol?
+    private var failedToEndObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
     private var itemStatusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
 
@@ -499,10 +642,20 @@ private final class PlaybackCleanupBox {
         setPrefetchTask(nil)
     }
 
+    func setAspectTask(_ task: Task<Void, Never>?) {
+        lock.lock()
+        let previous = aspectTask
+        aspectTask = task
+        lock.unlock()
+        previous?.cancel()
+    }
+
     func storePlayerResources(
         player: AVPlayer,
         timeObserverToken: Any,
         endObserver: NSObjectProtocol,
+        failedToEndObserver: NSObjectProtocol,
+        interruptionObserver: NSObjectProtocol,
         itemStatusObservation: NSKeyValueObservation,
         timeControlObservation: NSKeyValueObservation
     ) {
@@ -510,12 +663,16 @@ private final class PlaybackCleanupBox {
         let oldStatus = self.itemStatusObservation
         let oldControl = self.timeControlObservation
         let oldEnd = self.endObserver
+        let oldFailed = self.failedToEndObserver
+        let oldInterruption = self.interruptionObserver
         let oldPlayer = self.observedPlayer
         let oldToken = self.timeObserverToken
 
         self.observedPlayer = player
         self.timeObserverToken = timeObserverToken
         self.endObserver = endObserver
+        self.failedToEndObserver = failedToEndObserver
+        self.interruptionObserver = interruptionObserver
         self.itemStatusObservation = itemStatusObservation
         self.timeControlObservation = timeControlObservation
         lock.unlock()
@@ -524,6 +681,8 @@ private final class PlaybackCleanupBox {
             status: oldStatus,
             control: oldControl,
             endObserver: oldEnd,
+            failedToEndObserver: oldFailed,
+            interruptionObserver: oldInterruption,
             player: oldPlayer,
             token: oldToken
         )
@@ -531,23 +690,32 @@ private final class PlaybackCleanupBox {
 
     func teardownActivePlayer() {
         lock.lock()
+        let oldAspect = aspectTask
         let oldStatus = itemStatusObservation
         let oldControl = timeControlObservation
         let oldEnd = endObserver
+        let oldFailed = failedToEndObserver
+        let oldInterruption = interruptionObserver
         let oldPlayer = observedPlayer
         let oldToken = timeObserverToken
 
+        aspectTask = nil
         itemStatusObservation = nil
         timeControlObservation = nil
         endObserver = nil
+        failedToEndObserver = nil
+        interruptionObserver = nil
         observedPlayer = nil
         timeObserverToken = nil
         lock.unlock()
 
+        oldAspect?.cancel()
         Self.releaseResources(
             status: oldStatus,
             control: oldControl,
             endObserver: oldEnd,
+            failedToEndObserver: oldFailed,
+            interruptionObserver: oldInterruption,
             player: oldPlayer,
             token: oldToken
         )
@@ -557,27 +725,36 @@ private final class PlaybackCleanupBox {
         lock.lock()
         let oldLoad = loadTask
         let oldPrefetch = prefetchTask
+        let oldAspect = aspectTask
         let oldStatus = itemStatusObservation
         let oldControl = timeControlObservation
         let oldEnd = endObserver
+        let oldFailed = failedToEndObserver
+        let oldInterruption = interruptionObserver
         let oldPlayer = observedPlayer
         let oldToken = timeObserverToken
 
         loadTask = nil
         prefetchTask = nil
+        aspectTask = nil
         itemStatusObservation = nil
         timeControlObservation = nil
         endObserver = nil
+        failedToEndObserver = nil
+        interruptionObserver = nil
         observedPlayer = nil
         timeObserverToken = nil
         lock.unlock()
 
         oldLoad?.cancel()
         oldPrefetch?.cancel()
+        oldAspect?.cancel()
         Self.releaseResources(
             status: oldStatus,
             control: oldControl,
             endObserver: oldEnd,
+            failedToEndObserver: oldFailed,
+            interruptionObserver: oldInterruption,
             player: oldPlayer,
             token: oldToken
         )
@@ -587,6 +764,8 @@ private final class PlaybackCleanupBox {
         status: NSKeyValueObservation?,
         control: NSKeyValueObservation?,
         endObserver: NSObjectProtocol?,
+        failedToEndObserver: NSObjectProtocol?,
+        interruptionObserver: NSObjectProtocol?,
         player: AVPlayer?,
         token: Any?
     ) {
@@ -594,6 +773,12 @@ private final class PlaybackCleanupBox {
         control?.invalidate()
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
+        }
+        if let failedToEndObserver {
+            NotificationCenter.default.removeObserver(failedToEndObserver)
+        }
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
         }
         guard let player else { return }
         let cleanupBlock = {

@@ -57,12 +57,17 @@ struct VideoPlayerLayerView: UIViewRepresentable {
     }
 
     /// Uses full-screen fill for tall portrait videos (e.g. 9:16, 2:3) and aspect-fit for wider or landscape clips.
-    static func preferredGravity(for item: MediaItem) -> AVLayerVideoGravity {
-        guard item.pixelWidth > 0, item.pixelHeight > 0 else {
+    static func preferredGravity(for item: MediaItem, overrideAspectRatio: CGFloat? = nil) -> AVLayerVideoGravity {
+        let ratio: CGFloat
+        if let overrideAspectRatio, overrideAspectRatio.isFinite, overrideAspectRatio > 0 {
+            ratio = overrideAspectRatio
+        } else if item.pixelWidth > 0, item.pixelHeight > 0 {
+            ratio = item.aspectRatio
+        } else {
             return .resizeAspect
         }
-        let ratio = item.aspectRatio
-        if ratio > 0 && ratio <= 0.68 {
+
+        if ratio.isFinite && ratio > 0 && ratio <= 0.68 {
             return .resizeAspectFill
         }
         return .resizeAspect

@@ -30,8 +30,10 @@ struct PermissionView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                Spacer(minLength: 28)
+            GeometryReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 20)
 
                 // Stacked memory card emblem
                 ZStack {
@@ -155,9 +157,12 @@ struct PermissionView: View {
                         .foregroundColor(DesignTokens.textTertiary)
                         .multilineTextAlignment(.center)
                 }
-                .padding(.bottom, 22)
+                        .padding(.bottom, 22)
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                }
             }
-            .padding(.horizontal, 24)
         }
     }
 

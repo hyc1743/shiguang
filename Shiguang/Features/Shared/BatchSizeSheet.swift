@@ -23,7 +23,8 @@ struct BatchSizeSheet: View {
             )
             .ignoresSafeArea()
 
-            VStack(alignment: .leading, spacing: 18) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
                 // Header
                 HStack(spacing: 12) {
                     ZStack {
@@ -76,9 +77,6 @@ struct BatchSizeSheet: View {
                     segmentedRow(selection: $draftVideoSize)
                 }
 
-                Spacer(minLength: 4)
-
-                // Bottom buttons
                 HStack(spacing: 12) {
                     Button {
                         dismiss()
@@ -115,9 +113,10 @@ struct BatchSizeSheet: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.bottom, 18)
+                    .padding(.bottom, 18)
+                }
+                .padding(.horizontal, 20)
             }
-            .padding(.horizontal, 20)
         }
         .onAppear {
             draftPhotoSize = settingsStore.photoBatchSize

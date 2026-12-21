@@ -5,6 +5,7 @@ import UIKit
 
 struct VideoFeedView: View {
     let isActiveTab: Bool
+    let isSuspendedByModal: Bool
     let onOpenBatchSize: () -> Void
     let onOpenTrashSummary: (String) -> Void
 
@@ -14,16 +15,21 @@ struct VideoFeedView: View {
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var trashStore: PendingTrashStore
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
 
     @StateObject private var playback = VideoPlaybackController()
 
     @State private var items: [MediaItem] = []
     @State private var currentIndex: Int = 0
+    @State private var batchID: UUID = UUID()
     @State private var hasLoadedBatch: Bool = false
     @State private var batchStartedWithItems: Bool = false
     @State private var dragOffsetY: CGFloat = 0
     @State private var isTransitioningPage: Bool = false
     @State private var isDeletingTransition: Bool = false
+    @State private var transitionTask: Task<Void, Never>? = nil
+    @State private var deleteTask: Task<Void, Never>? = nil
+    @State private var shareTask: Task<Void, Never>? = nil
 
     @State private var thumbnails: [String: UIImage] = [:]
     @State private var resolvedLocations: [String: ResolvedLocation] = [:]
@@ -55,10 +61,12 @@ struct VideoFeedView: View {
 
     init(
         isActiveTab: Bool,
+        isSuspendedByModal: Bool = false,
         onOpenBatchSize: @escaping () -> Void,
         onOpenTrashSummary: @escaping (String) -> Void
     ) {
         self.isActiveTab = isActiveTab
+        self.isSuspendedByModal = isSuspendedByModal
         self.onOpenBatchSize = onOpenBatchSize
         self.onOpenTrashSummary = onOpenTrashSummary
     }
@@ -78,6 +86,7 @@ struct VideoFeedView: View {
 
     private var shouldPlayActiveVideo: Bool {
         isActiveTab
+            && !isSuspendedByModal
             && scenePhase == .active
             && detailItem == nil
             && sharePayload == nil
@@ -119,7 +128,7 @@ struct VideoFeedView: View {
                 playback.setMuted(settingsStore.videoStartsMuted)
                 didInitializeMute = true
             }
-            if isActiveTab {
+            if isActiveTab && !isSuspendedByModal {
                 if !hasLoadedBatch {
                     loadNewBatch()
                 } else {
@@ -131,8 +140,11 @@ struct VideoFeedView: View {
             }
         }
         .onDisappear {
+            cancelPendingTasks()
             playIndicatorTask?.cancel()
             toastTask?.cancel()
+            resetInteractionAndTransitionState(cancelScrub: true)
+            isExportingShare = false
             playback.stopAndRelease()
         }
         .onChange(of: isActiveTab) { active in
@@ -142,21 +154,51 @@ struct VideoFeedView: View {
                     loadNewBatch()
                 } else {
                     syncPlaybackAllowance()
-                    activateCurrentIndexIfNeeded()
+                    if !isSuspendedByModal {
+                        activateCurrentIndexIfNeeded()
+                    }
                 }
             } else {
+                resetInteractionState(cancelScrub: true)
                 playback.setCanAutoPlay(false)
                 playback.pauseForTransition()
             }
         }
-        .onChange(of: scenePhase) { _ in
+        .onChange(of: isSuspendedByModal) { suspended in
+            if suspended {
+                resetInteractionState(cancelScrub: true)
+                playback.setCanAutoPlay(false)
+                playback.pauseForTransition()
+            } else {
+                syncPlaybackAllowance()
+                if isActiveTab && hasLoadedBatch {
+                    activateCurrentIndexIfNeeded()
+                }
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                resetInteractionState(cancelScrub: true)
+            }
             syncPlaybackAllowance()
         }
-        .onChange(of: detailItem != nil) { _ in
+        .onChange(of: detailItem != nil) { isPresented in
+            if isPresented {
+                resetInteractionState(cancelScrub: true)
+            }
             syncPlaybackAllowance()
         }
-        .onChange(of: sharePayload != nil) { _ in
+        .onChange(of: sharePayload != nil) { isPresented in
+            if isPresented {
+                resetInteractionState(cancelScrub: true)
+            }
             syncPlaybackAllowance()
+        }
+        .onChange(of: trashStore.idSet) { trashIDs in
+            let pruned = deletedIDsInBatch.intersection(trashIDs)
+            if pruned != deletedIDsInBatch {
+                deletedIDsInBatch = pruned
+            }
         }
         .onChange(of: settingsStore.videoStartsMuted) { muted in
             playback.setMuted(muted)
@@ -206,10 +248,14 @@ struct VideoFeedView: View {
                         .id("slot-\(item.id)")
                         .offset(y: dragOffsetY)
                 } else {
-                    completionCardView
-                        .frame(width: proxy.size.width, height: pageHeight)
-                        .id("slot-completion")
-                        .offset(y: dragOffsetY)
+                    let windowInsets = currentWindowSafeAreaInsets()
+                    completionCardView(
+                        topInset: max(proxy.safeAreaInsets.top, windowInsets.top),
+                        bottomInset: max(proxy.safeAreaInsets.bottom, windowInsets.bottom)
+                    )
+                    .frame(width: proxy.size.width, height: pageHeight)
+                    .id("slot-completion")
+                    .offset(y: dragOffsetY)
                 }
 
                 // Next page preview (below viewport)
@@ -219,10 +265,14 @@ struct VideoFeedView: View {
                         .id("slot-\(nextItem.id)")
                         .offset(y: pageHeight + dragOffsetY)
                 } else if currentIndex + 1 == items.count && !items.isEmpty {
-                    completionCardView
-                        .frame(width: proxy.size.width, height: pageHeight)
-                        .id("slot-completion-preview")
-                        .offset(y: pageHeight + dragOffsetY)
+                    let windowInsets = currentWindowSafeAreaInsets()
+                    completionCardView(
+                        topInset: max(proxy.safeAreaInsets.top, windowInsets.top),
+                        bottomInset: max(proxy.safeAreaInsets.bottom, windowInsets.bottom)
+                    )
+                    .frame(width: proxy.size.width, height: pageHeight)
+                    .id("slot-completion-preview")
+                    .offset(y: pageHeight + dragOffsetY)
                 }
 
                 // Heart burst overlay (non-interactive)
@@ -243,7 +293,8 @@ struct VideoFeedView: View {
     }
 
     private func posterPage(for item: MediaItem, isCurrent: Bool, pageSize: CGSize) -> some View {
-        let gravity = VideoPlayerLayerView.preferredGravity(for: item)
+        let overrideRatio = (isCurrent && playback.activeAssetID == item.id) ? playback.activeDisplayAspectRatio : nil
+        let gravity = VideoPlayerLayerView.preferredGravity(for: item, overrideAspectRatio: overrideRatio)
         let isFill = gravity == .resizeAspectFill
 
         return ZStack {
@@ -669,16 +720,22 @@ struct VideoFeedView: View {
     // MARK: - Interactive Playback Scrub Bar
 
     private func scrubBarSection(for item: MediaItem) -> some View {
-        let totalDuration = playback.activeAssetID == item.id && playback.duration > 0
+        let rawDuration = playback.activeAssetID == item.id && playback.duration.isFinite && playback.duration > 0
             ? playback.duration
-            : max(item.duration, 0)
-        let shownProgress = isScrubDragging
+            : (item.duration.isFinite && item.duration > 0 ? item.duration : 0)
+        let totalDuration = rawDuration.isFinite ? max(rawDuration, 0) : 0
+        let rawProgress = isScrubDragging
             ? scrubPreviewProgress
             : (playback.activeAssetID == item.id ? playback.progress : 0)
+        let shownProgress = rawProgress.isFinite ? min(max(rawProgress, 0), 1) : 0
         let shownElapsed = shownProgress * totalDuration
+        let canScrub = totalDuration > 0
+            && playback.activeAssetID == item.id
+            && playback.player != nil
+            && !playback.loadFailed
 
         return VStack(spacing: 8) {
-            if isScrubDragging && totalDuration > 0 && playback.player != nil && playback.activeAssetID == item.id {
+            if isScrubDragging && canScrub {
                 HStack(spacing: 6) {
                     Text(Formatters.formatDuration(shownElapsed))
                         .foregroundColor(.white)
@@ -695,7 +752,7 @@ struct VideoFeedView: View {
             }
 
             GeometryReader { barProxy in
-                let width = max(barProxy.size.width, 1)
+                let width = barProxy.size.width.isFinite ? max(barProxy.size.width, 1) : 1
                 let trackHeight: CGFloat = isScrubDragging ? 6 : 3
                 let fillWidth = max(0, min(width, width * shownProgress))
 
@@ -721,10 +778,10 @@ struct VideoFeedView: View {
                 .highPriorityGesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            guard totalDuration > 0,
-                                  playback.activeAssetID == item.id,
-                                  playback.player != nil else { return }
-                            let fraction = min(max(Double(value.location.x / width), 0), 1)
+                            guard canScrub else { return }
+                            let rawX = value.location.x
+                            guard rawX.isFinite else { return }
+                            let fraction = min(max(Double(rawX / width), 0), 1)
                             if !isScrubDragging {
                                 withAnimation(.easeOut(duration: 0.14)) {
                                     isScrubDragging = true
@@ -738,7 +795,8 @@ struct VideoFeedView: View {
                         }
                         .onEnded { value in
                             guard isScrubDragging else { return }
-                            let fraction = min(max(Double(value.location.x / width), 0), 1)
+                            let rawX = value.location.x
+                            let fraction = rawX.isFinite ? min(max(Double(rawX / width), 0), 1) : shownProgress
                             scrubPreviewProgress = fraction
                             playback.endScrubbing(finalProgress: fraction)
                             withAnimation(.easeOut(duration: 0.16)) {
@@ -808,8 +866,11 @@ struct VideoFeedView: View {
         .padding(.bottom, tabBarClearance)
     }
 
-    private var completionCardView: some View {
-        ZStack {
+    private func completionCardView(topInset: CGFloat, bottomInset: CGFloat) -> some View {
+        let safeTop = topInset.isFinite ? max(0, topInset) : 0
+        let safeBottom = bottomInset.isFinite ? max(0, bottomInset) : 0
+
+        return ZStack {
             LinearGradient(
                 colors: [
                     DesignTokens.accentIndigo.opacity(0.28),
@@ -821,7 +882,7 @@ struct VideoFeedView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 24) {
+            VStack(spacing: 18) {
                 ZStack {
                     Circle()
                         .fill(DesignTokens.accentIndigo.opacity(0.22))
@@ -918,7 +979,8 @@ struct VideoFeedView: View {
                 }
                 .padding(.horizontal, 28)
             }
-            .padding(.bottom, tabBarClearance + 16)
+            .padding(.top, safeTop + 56)
+            .padding(.bottom, safeBottom + tabBarClearance + 16)
         }
     }
 
@@ -980,28 +1042,38 @@ struct VideoFeedView: View {
     }
 
     private func commitPageTransition(to targetIndex: Int, direction: CGFloat, pageHeight: CGFloat) {
+        transitionTask?.cancel()
         isTransitioningPage = true
+        resetInteractionState(cancelScrub: true)
         playback.pauseForTransition()
 
         withAnimation(.easeOut(duration: 0.2)) {
             dragOffsetY = direction * pageHeight
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.21) {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                currentIndex = targetIndex
-                dragOffsetY = 0
-                isTransitioningPage = false
+        let requestBatchID = batchID
+        transitionTask = Task {
+            try? await Task.sleep(nanoseconds: 210_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled, self.batchID == requestBatchID else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    currentIndex = min(max(targetIndex, 0), items.count)
+                    dragOffsetY = 0
+                    isTransitioningPage = false
+                    transitionTask = nil
+                }
+                activateCurrentIndexIfNeeded()
             }
-            activateCurrentIndexIfNeeded()
         }
     }
 
     // MARK: - Feed Lifecycle & Actions
 
     private func loadNewBatch() {
+        cancelPendingTasks()
         playback.stopAndRelease()
         let batch = photoService.sampleBatch(
             category: .videos,
@@ -1014,11 +1086,11 @@ struct VideoFeedView: View {
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
+            batchID = UUID()
             items = batch
             currentIndex = 0
-            dragOffsetY = 0
-            isTransitioningPage = false
-            isDeletingTransition = false
+            resetInteractionAndTransitionState(cancelScrub: false)
+            isExportingShare = false
             undoStack.removeAll()
             viewedIDsInBatch.removeAll()
             favoritedIDsInBatch.removeAll()
@@ -1028,7 +1100,7 @@ struct VideoFeedView: View {
             hasLoadedBatch = true
         }
 
-        if isActiveTab {
+        if isActiveTab && !isSuspendedByModal {
             activateCurrentIndexIfNeeded()
         }
     }
@@ -1042,7 +1114,7 @@ struct VideoFeedView: View {
             return
         }
 
-        guard isActiveTab else {
+        guard isActiveTab && !isSuspendedByModal else {
             playback.setCanAutoPlay(false)
             return
         }
@@ -1099,6 +1171,7 @@ struct VideoFeedView: View {
         }
 
         // Optimistic UI update.
+        let requestBatchID = batchID
         updateItemFavoriteState(id: item.id, isFavorite: targetFavorite)
 
         Task {
@@ -1106,6 +1179,7 @@ struct VideoFeedView: View {
                 try await photoService.setFavorite(targetFavorite, for: item.asset)
             } catch {
                 await MainActor.run {
+                    guard self.batchID == requestBatchID else { return }
                     updateItemFavoriteState(id: item.id, isFavorite: !targetFavorite)
                     if targetFavorite {
                         favoritedIDsInBatch.remove(item.id)
@@ -1134,11 +1208,21 @@ struct VideoFeedView: View {
         guard !isExportingShare else { return }
         HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
         isExportingShare = true
+        let requestBatchID = batchID
+        let targetID = item.id
 
-        Task {
+        shareTask?.cancel()
+        shareTask = Task {
             let exported = await photoService.requestShareItems(for: item.asset)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard self.batchID == requestBatchID else { return }
                 isExportingShare = false
+                shareTask = nil
+                guard isActiveTab,
+                      !isSuspendedByModal,
+                      scenePhase == .active,
+                      currentItem?.id == targetID else { return }
                 if exported.isEmpty {
                     showToast("视频导出失败，请稍后重试")
                 } else {
@@ -1151,8 +1235,10 @@ struct VideoFeedView: View {
     private func deleteCurrentVideo() {
         guard let item = currentItem, !isDeletingTransition, !isTransitioningPage else { return }
         isDeletingTransition = true
+        resetInteractionState(cancelScrub: true)
         HapticService.impact(.medium, enabled: settingsStore.hapticsEnabled)
 
+        let requestBatchID = batchID
         let deletedIndex = currentIndex
         undoStack.append(UndoEntry(item: item, index: deletedIndex))
         deletedIDsInBatch.insert(item.id)
@@ -1180,27 +1266,35 @@ struct VideoFeedView: View {
             dragOffsetY = -56
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                if deletedIndex < items.count && items[deletedIndex].id == item.id {
-                    items.remove(at: deletedIndex)
-                } else if let idx = items.firstIndex(where: { $0.id == item.id }) {
-                    items.remove(at: idx)
+        deleteTask?.cancel()
+        deleteTask = Task {
+            try? await Task.sleep(nanoseconds: 190_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled, self.batchID == requestBatchID else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    if deletedIndex < items.count && items[deletedIndex].id == item.id {
+                        items.remove(at: deletedIndex)
+                    } else if let idx = items.firstIndex(where: { $0.id == item.id }) {
+                        items.remove(at: idx)
+                    }
+                    currentIndex = min(max(currentIndex, 0), items.count)
+                    dragOffsetY = 0
+                    isDeletingTransition = false
+                    deleteTask = nil
                 }
-                if currentIndex > items.count {
-                    currentIndex = items.count
-                }
-                dragOffsetY = 0
-                isDeletingTransition = false
+                activateCurrentIndexIfNeeded()
             }
-            activateCurrentIndexIfNeeded()
         }
     }
 
     private func undoLastDelete() {
-        guard let entry = undoStack.popLast(), !isTransitioningPage, !isDeletingTransition else { return }
+        guard !isTransitioningPage, !isDeletingTransition, let entry = undoStack.popLast() else { return }
+        transitionTask?.cancel()
+        deleteTask?.cancel()
+        resetInteractionState(cancelScrub: true)
         HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
 
         trashStore.remove(id: entry.item.id)
@@ -1233,7 +1327,7 @@ struct VideoFeedView: View {
 
     private func reconcileWithPhotoLibrary() {
         if items.isEmpty {
-            if !batchStartedWithItems && isActiveTab && photoService.countAssets(in: .videos) > 0 {
+            if !batchStartedWithItems && isActiveTab && !isSuspendedByModal && photoService.countAssets(in: .videos) > 0 {
                 loadNewBatch()
             }
             return
@@ -1241,45 +1335,99 @@ struct VideoFeedView: View {
 
         let ids = items.map(\.id)
         let existingItems = photoService.fetchMediaItems(byLocalIdentifiers: ids)
-        let existingByID = Dictionary(uniqueKeysWithValues: existingItems.map { ($0.id, $0) })
+        let existingByID = Dictionary(
+            existingItems.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let previousActiveID = currentItem?.id
 
+        var removedBeforeCurrent = 0
         var updated: [MediaItem] = []
         updated.reserveCapacity(items.count)
-        for item in items {
+        for (idx, item) in items.enumerated() {
             if let fresh = existingByID[item.id] {
                 if favoriteInFlightIDs.contains(item.id) {
                     updated.append(fresh.withFavorite(item.isFavorite))
                 } else {
                     updated.append(fresh)
                 }
+            } else if idx < currentIndex {
+                removedBeforeCurrent += 1
             }
         }
 
-        let didRemoveActive = previousActiveID.map { existingByID[$0] == nil } ?? false
         if updated.count != items.count {
-            items = updated
-            if currentIndex > items.count {
-                currentIndex = items.count
+            transitionTask?.cancel()
+            transitionTask = nil
+            deleteTask?.cancel()
+            deleteTask = nil
+            resetInteractionAndTransitionState(cancelScrub: true)
+
+            let nextIndex: Int
+            if let previousActiveID, let relocated = updated.firstIndex(where: { $0.id == previousActiveID }) {
+                nextIndex = relocated
+            } else {
+                nextIndex = min(max(currentIndex - removedBeforeCurrent, 0), updated.count)
             }
+
+            items = updated
+            currentIndex = nextIndex
+
             let undoIDs = undoStack.map(\.item.id)
             let validUndoIDs = Set(photoService.fetchMediaItems(byLocalIdentifiers: undoIDs).map(\.id))
             undoStack.removeAll { !validUndoIDs.contains($0.item.id) }
+            deletedIDsInBatch = deletedIDsInBatch.intersection(trashStore.idSet)
 
-            if didRemoveActive {
+            let newActiveID = currentItem?.id
+            if newActiveID == nil || newActiveID != previousActiveID {
                 playback.stopAndRelease()
                 activateCurrentIndexIfNeeded()
+            } else {
+                trimThumbnailCache()
             }
         } else {
             items = updated
         }
     }
 
+    private func cancelPendingTasks() {
+        transitionTask?.cancel()
+        transitionTask = nil
+        deleteTask?.cancel()
+        deleteTask = nil
+        shareTask?.cancel()
+        shareTask = nil
+    }
+
+    private func resetInteractionState(cancelScrub: Bool) {
+        if isScrubDragging || scrubPreviewProgress != 0 {
+            isScrubDragging = false
+            scrubPreviewProgress = 0
+        }
+        if cancelScrub {
+            playback.cancelScrubbing()
+        }
+    }
+
+    private func currentWindowSafeAreaInsets() -> UIEdgeInsets {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let window = activeScene?.windows.first(where: \.isKeyWindow) ?? activeScene?.windows.first
+        return window?.safeAreaInsets ?? .zero
+    }
+
+    private func resetInteractionAndTransitionState(cancelScrub: Bool) {
+        resetInteractionState(cancelScrub: cancelScrub)
+        isTransitioningPage = false
+        isDeletingTransition = false
+        dragOffsetY = 0
+    }
+
     // MARK: - Media Helpers
 
     private func loadThumbnailIfNeeded(for item: MediaItem, viewSize: CGSize) async {
         guard thumbnails[item.id] == nil else { return }
-        let scale = UIScreen.main.scale
+        let scale = displayScale > 0 ? displayScale : 2.0
         let targetSize = CGSize(
             width: min(max(viewSize.width * scale, 540), 1290),
             height: min(max(viewSize.height * scale, 960), 2796)

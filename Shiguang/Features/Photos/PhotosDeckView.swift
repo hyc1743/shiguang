@@ -4,6 +4,7 @@ import SwiftUI
 import UIKit
 
 struct PhotosDeckView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var photoService: PhotoLibraryService
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var statsStore: StatsStore
@@ -11,6 +12,7 @@ struct PhotosDeckView: View {
     @EnvironmentObject private var trashStore: PendingTrashStore
 
     let isActiveTab: Bool
+    let isSuspendedByModal: Bool
     let onImmersionChanged: (Bool) -> Void
     let onOpenBatchSize: () -> Void
     let onOpenTrashSummary: (String) -> Void
@@ -33,6 +35,9 @@ struct PhotosDeckView: View {
     @State private var immersionItem: MediaItem? = nil
     @State private var immersionImage: UIImage? = nil
     @State private var immersionDismissOffset: CGFloat = 0
+    @State private var immersionLoadFailed: Bool = false
+    @State private var immersionRetryToken: Int = 0
+    @State private var liveStopSignal: UUID? = nil
 
     @State private var detailItem: MediaItem? = nil
     @State private var sharePayload: SharePayload? = nil
@@ -75,14 +80,25 @@ struct PhotosDeckView: View {
 
     init(
         isActiveTab: Bool,
+        isSuspendedByModal: Bool = false,
         onImmersionChanged: @escaping (Bool) -> Void,
         onOpenBatchSize: @escaping () -> Void,
         onOpenTrashSummary: @escaping (String) -> Void
     ) {
         self.isActiveTab = isActiveTab
+        self.isSuspendedByModal = isSuspendedByModal
         self.onImmersionChanged = onImmersionChanged
         self.onOpenBatchSize = onOpenBatchSize
         self.onOpenTrashSummary = onOpenTrashSummary
+    }
+
+    private var isLivePlaybackAllowed: Bool {
+        isActiveTab &&
+            !isSuspendedByModal &&
+            !isImmersionActive &&
+            scenePhase == .active &&
+            detailItem == nil &&
+            sharePayload == nil
     }
 
     private var currentItem: MediaItem? {
@@ -182,11 +198,17 @@ struct PhotosDeckView: View {
                 drawNewBatch(category: selectedCategory)
             }
         }
+        .onChange(of: isLivePlaybackAllowed) { allowed in
+            if !allowed {
+                liveStopSignal = UUID()
+            }
+        }
         .onChange(of: isActiveTab) { active in
             if !active {
                 if isImmersionActive {
                     exitImmersion()
                 }
+                liveStopSignal = UUID()
                 stopAllCaching()
             } else {
                 if batch.isEmpty && !isLoadingBatch && photoService.authorizationState.canReadAssets {
@@ -424,6 +446,9 @@ struct PhotosDeckView: View {
                         currentIndex: currentIndex,
                         batchID: batchID,
                         canUndo: !undoStack.isEmpty,
+                        queuedDeleteIDs: trashStore.idSet,
+                        isLivePlaybackAllowed: isLivePlaybackAllowed,
+                        liveStopSignal: liveStopSignal,
                         heartBurstTrigger: heartBurstTrigger,
                         hapticsEnabled: settingsStore.hapticsEnabled,
                         undoEvent: undoEvent,
@@ -669,28 +694,50 @@ struct PhotosDeckView: View {
                 .opacity(dragFade)
                 .ignoresSafeArea()
 
-            ZoomableImageView(
-                image: immersionImage ?? activePreviewImage,
-                imageID: item.id,
-                onSingleTap: {
-                    exitImmersion()
-                },
-                onDismissDragChanged: { offset in
-                    if offset == 0 {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            immersionDismissOffset = 0
+            if let displayImage = immersionImage ?? activePreviewImage {
+                ZoomableImageView(
+                    image: displayImage,
+                    imageID: item.id,
+                    onSingleTap: {
+                        exitImmersion()
+                    },
+                    onDismissDragChanged: { offset in
+                        if offset == 0 {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                immersionDismissOffset = 0
+                            }
+                        } else {
+                            immersionDismissOffset = offset
                         }
-                    } else {
-                        immersionDismissOffset = offset
+                    },
+                    onDismiss: {
+                        exitImmersion()
                     }
-                },
-                onDismiss: {
-                    exitImmersion()
+                )
+                .scaleEffect(dragScale)
+                .offset(y: immersionDismissOffset)
+                .ignoresSafeArea()
+            } else if immersionLoadFailed {
+                VStack(spacing: 14) {
+                    Image(systemName: "icloud.slash")
+                        .font(.system(size: 40, weight: .light))
+                        .foregroundColor(DesignTokens.textSecondary)
+                    Text("高清图加载失败，轻点重试")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(DesignTokens.textSecondary)
                 }
-            )
-            .scaleEffect(dragScale)
-            .offset(y: immersionDismissOffset)
-            .ignoresSafeArea()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    immersionLoadFailed = false
+                    immersionRetryToken &+= 1
+                }
+            } else {
+                ProgressView()
+                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                    .scaleEffect(1.1)
+            }
 
             VStack {
                 HStack {
@@ -712,7 +759,7 @@ struct PhotosDeckView: View {
             }
             .opacity(dragFade)
         }
-        .task(id: item.id) {
+        .task(id: "\(item.id)-\(immersionRetryToken)") {
             await loadHighResolutionImmersionImage(for: item)
         }
     }
@@ -811,7 +858,12 @@ struct PhotosDeckView: View {
 
         let currentIDs = batch.map(\.id)
         let refreshed = photoService.fetchMediaItems(byLocalIdentifiers: currentIDs)
-        let refreshedByID = Dictionary(uniqueKeysWithValues: refreshed.map { ($0.id, $0) })
+        let refreshedByID = Dictionary(
+            refreshed.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let previousActiveID = currentItem?.id
+        let previousCount = batch.count
 
         var newBatch: [MediaItem] = []
         var removedBeforeCurrent = 0
@@ -843,11 +895,16 @@ struct PhotosDeckView: View {
         let validIDs = Set(newBatch.map(\.id))
         undoStack.removeAll { !validIDs.contains($0.item.id) }
 
-        if newBatch.count != batch.count {
+        if newBatch.count != previousCount {
             batch = newBatch
             let adjustedIndex = max(0, currentIndex - removedBeforeCurrent)
             currentIndex = min(adjustedIndex, newBatch.count)
-            updateCachingWindow()
+            let newActiveID = currentItem?.id
+            if newActiveID != previousActiveID {
+                handleActiveCardChanged()
+            } else {
+                updateCachingWindow()
+            }
         } else {
             batch = newBatch
         }
@@ -933,6 +990,12 @@ struct PhotosDeckView: View {
 
     private func handleDeleteCurrent() {
         guard let item = currentItem else { return }
+        if trashStore.contains(item.id) {
+            currentIndex += 1
+            showToast("已在待删列表")
+            return
+        }
+
         let previousIndex = currentIndex
 
         let estimated: Int64? = item.estimatedBytes > 0 ? item.estimatedBytes : nil
@@ -960,7 +1023,7 @@ struct PhotosDeckView: View {
         let targetIndex = currentIndex - 1
         if batch.indices.contains(targetIndex) {
             let targetID = batch[targetIndex].id
-            undoStack.removeAll { $0.action == .skipped && $0.item.id == targetID }
+            undoStack.removeAll { $0.item.id == targetID }
         }
         currentIndex = targetIndex
     }
@@ -1005,6 +1068,7 @@ struct PhotosDeckView: View {
         }
 
         let asset = oldItem.asset
+        let requestBatchID = batchID
         Task { @MainActor in
             defer {
                 favoriteInFlightIDs.remove(item.id)
@@ -1012,6 +1076,7 @@ struct PhotosDeckView: View {
             do {
                 try await photoService.setFavorite(newFavorite, for: asset)
             } catch {
+                guard batchID == requestBatchID else { return }
                 if let currentIdx = batch.firstIndex(where: { $0.id == item.id }) {
                     batch[currentIdx] = batch[currentIdx].withFavorite(oldItem.isFavorite)
                 }
@@ -1045,9 +1110,12 @@ struct PhotosDeckView: View {
     }
 
     private func enterImmersion(for item: MediaItem) {
+        liveStopSignal = UUID()
         immersionItem = item
         immersionImage = activePreviewImage
         immersionDismissOffset = 0
+        immersionLoadFailed = false
+        immersionRetryToken = 0
         withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
             isImmersionActive = true
         }
@@ -1064,6 +1132,7 @@ struct PhotosDeckView: View {
             if !isImmersionActive {
                 immersionItem = nil
                 immersionImage = nil
+                immersionLoadFailed = false
             }
         }
     }
@@ -1081,14 +1150,26 @@ struct PhotosDeckView: View {
             contentMode: .aspectFit,
             allowNetwork: true
         )
-        guard !Task.isCancelled, immersionItem?.id == item.id, let highRes else { return }
-        immersionImage = highRes
+        guard !Task.isCancelled, immersionItem?.id == item.id else { return }
+        if let highRes {
+            immersionImage = highRes
+            immersionLoadFailed = false
+        } else if immersionImage == nil && activePreviewImage == nil {
+            immersionLoadFailed = true
+        }
     }
 
     private func presentLimitedLibraryPicker() {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow),
-              var topController = window.rootViewController else {
+        let activeWindows = scenes
+            .filter { $0.activationState == .foregroundActive }
+            .flatMap(\.windows)
+        let allWindows = scenes.flatMap(\.windows)
+        let targetWindow = activeWindows.first(where: \.isKeyWindow)
+            ?? activeWindows.first(where: { $0.rootViewController != nil })
+            ?? allWindows.first(where: \.isKeyWindow)
+            ?? allWindows.first(where: { $0.rootViewController != nil })
+        guard var topController = targetWindow?.rootViewController else {
             return
         }
         while let presented = topController.presentedViewController {

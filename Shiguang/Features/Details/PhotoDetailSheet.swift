@@ -269,18 +269,32 @@ struct PhotoDetailSheet: View {
         return "未知"
     }
 
+    private func validCoordinate(_ coordinate: CLLocationCoordinate2D?) -> CLLocationCoordinate2D? {
+        guard let coordinate = coordinate, CLLocationCoordinate2DIsValid(coordinate) else {
+            return nil
+        }
+        return coordinate
+    }
+
+    private func validAltitude(_ value: Double?) -> Double? {
+        guard let value = value, value.isFinite, abs(value) < 1_000_000 else {
+            return nil
+        }
+        return value
+    }
+
     private var activeCoordinate: CLLocationCoordinate2D? {
-        metadata?.coordinate ?? item.asset.location?.coordinate
+        validCoordinate(metadata?.coordinate) ?? validCoordinate(item.asset.location?.coordinate)
     }
 
     private var activeAltitudeMeters: Double? {
-        if let metaAltitude = metadata?.altitudeMeters {
+        if let metaAltitude = validAltitude(metadata?.altitudeMeters) {
             return metaAltitude
         }
         guard let assetLocation = item.asset.location, assetLocation.verticalAccuracy >= 0 else {
             return nil
         }
-        return assetLocation.altitude
+        return validAltitude(assetLocation.altitude)
     }
 
     private var locationSection: some View {
@@ -294,7 +308,7 @@ struct PhotoDetailSheet: View {
                     ZStack(alignment: .bottomTrailing) {
                         Map(
                             coordinateRegion: $region,
-                            interactionModes: [.pan, .zoom],
+                            interactionModes: [.zoom],
                             annotationItems: pins
                         ) { pin in
                             MapAnnotation(coordinate: pin.coordinate) {
@@ -442,6 +456,7 @@ struct PhotoDetailSheet: View {
                         Text("回到那天")
                             .font(.system(size: 14, weight: .semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 16)
@@ -485,7 +500,12 @@ struct PhotoDetailSheet: View {
         isLoadingMetadata = true
         resolvedLocation = nil
 
-        let initialLocation = item.asset.location
+        let initialLocation: CLLocation? = {
+            guard let loc = item.asset.location, CLLocationCoordinate2DIsValid(loc.coordinate) else {
+                return nil
+            }
+            return loc
+        }()
         if let initialLocation = initialLocation {
             region = MKCoordinateRegion(
                 center: initialLocation.coordinate,
@@ -506,7 +526,7 @@ struct PhotoDetailSheet: View {
                 metadata = loaded
                 isLoadingMetadata = false
 
-                if initialLocation == nil, let coordinate = loaded.coordinate {
+                if initialLocation == nil, let coordinate = validCoordinate(loaded.coordinate) {
                     region = MKCoordinateRegion(
                         center: coordinate,
                         span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012)

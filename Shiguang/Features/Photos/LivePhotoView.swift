@@ -4,7 +4,7 @@ import SwiftUI
 struct LivePhotoView: UIViewRepresentable {
     let livePhoto: PHLivePhoto?
     let playToken: UUID?
-    let onPlaybackEnded: () -> Void
+    let onPlaybackEnded: (UUID) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onPlaybackEnded: onPlaybackEnded)
@@ -23,35 +23,42 @@ struct LivePhotoView: UIViewRepresentable {
         context.coordinator.onPlaybackEnded = onPlaybackEnded
 
         if uiView.livePhoto !== livePhoto {
+            // Detach delegate before stopping so programmatic stop never fires a stale end callback.
+            uiView.delegate = nil
             uiView.stopPlayback()
             uiView.livePhoto = livePhoto
-            context.coordinator.lastPlayToken = nil
+            context.coordinator.activeToken = nil
+            uiView.delegate = context.coordinator
         }
 
         if let token = playToken,
            livePhoto != nil,
-           context.coordinator.lastPlayToken != token {
-            context.coordinator.lastPlayToken = token
+           context.coordinator.activeToken != token {
+            uiView.delegate = nil
             uiView.stopPlayback()
+            context.coordinator.activeToken = token
+            uiView.delegate = context.coordinator
             uiView.startPlayback(with: .full)
-        } else if playToken == nil && context.coordinator.lastPlayToken != nil {
-            context.coordinator.lastPlayToken = nil
+        } else if playToken == nil && context.coordinator.activeToken != nil {
+            uiView.delegate = nil
             uiView.stopPlayback()
+            context.coordinator.activeToken = nil
+            uiView.delegate = context.coordinator
         }
     }
 
     static func dismantleUIView(_ uiView: PHLivePhotoView, coordinator: Coordinator) {
-        uiView.stopPlayback()
         uiView.delegate = nil
+        uiView.stopPlayback()
         uiView.livePhoto = nil
-        coordinator.lastPlayToken = nil
+        coordinator.activeToken = nil
     }
 
     final class Coordinator: NSObject, PHLivePhotoViewDelegate {
-        var onPlaybackEnded: () -> Void
-        var lastPlayToken: UUID?
+        var onPlaybackEnded: (UUID) -> Void
+        var activeToken: UUID?
 
-        init(onPlaybackEnded: @escaping () -> Void) {
+        init(onPlaybackEnded: @escaping (UUID) -> Void) {
             self.onPlaybackEnded = onPlaybackEnded
         }
 
@@ -59,9 +66,11 @@ struct LivePhotoView: UIViewRepresentable {
             _ livePhotoView: PHLivePhotoView,
             didEndPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle
         ) {
+            guard let endedToken = activeToken else { return }
             DispatchQueue.main.async { [weak self] in
-                self?.lastPlayToken = nil
-                self?.onPlaybackEnded()
+                guard let self, self.activeToken == endedToken else { return }
+                self.activeToken = nil
+                self.onPlaybackEnded(endedToken)
             }
         }
     }

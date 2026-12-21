@@ -107,6 +107,7 @@ struct ZoomableImageView: UIViewRepresentable {
         }
 
         func resetImageFrame() {
+            contentInset = .zero
             zoomImageView.frame = CGRect(origin: .zero, size: bounds.size)
             contentSize = bounds.size
         }
@@ -172,8 +173,9 @@ struct ZoomableImageView: UIViewRepresentable {
         }
 
         @objc func handleDismissPan(_ gesture: UIPanGestureRecognizer) {
-            let translation = gesture.translation(in: gesture.view)
-            let velocity = gesture.velocity(in: gesture.view)
+            let referenceView = gesture.view?.superview ?? gesture.view
+            let translation = gesture.translation(in: referenceView)
+            let velocity = gesture.velocity(in: referenceView)
 
             switch gesture.state {
             case .changed:
@@ -199,7 +201,8 @@ struct ZoomableImageView: UIViewRepresentable {
                 return true
             }
             guard scrollView.zoomScale <= 1.02 else { return false }
-            let velocity = pan.velocity(in: scrollView)
+            let referenceView = scrollView.superview ?? scrollView
+            let velocity = pan.velocity(in: referenceView)
             return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.15
         }
 

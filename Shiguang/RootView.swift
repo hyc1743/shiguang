@@ -7,6 +7,7 @@ enum AppTab: Int, CaseIterable, Hashable {
 }
 
 struct RootView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var photoService: PhotoLibraryService
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var statsStore: StatsStore
@@ -18,6 +19,10 @@ struct RootView: View {
     @State private var showBatchSummary: Bool = false
     @State private var showBatchSizeSheet: Bool = false
     @State private var batchSummarySource: String? = nil
+
+    private var isSuspendedByModal: Bool {
+        showBatchSummary || showBatchSizeSheet
+    }
 
     var body: some View {
         ZStack {
@@ -41,6 +46,16 @@ struct RootView: View {
                 AudioSessionService.configureAmbient()
             }
         }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                photoService.refreshAuthorizationStatus()
+                if photoService.authorizationState.canReadAssets {
+                    AudioSessionService.configureAmbient()
+                }
+            } else if phase == .background || phase == .inactive {
+                seenStore.flushPendingPersistence()
+            }
+        }
         .sheet(isPresented: $showBatchSummary) {
             BatchSummaryView(
                 title: batchSummarySource ?? "待确认删除",
@@ -59,7 +74,7 @@ struct RootView: View {
         .sheet(isPresented: $showBatchSizeSheet) {
             BatchSizeSheet()
                 .environmentObject(settingsStore)
-                .presentationDetents([.height(330)])
+                .presentationDetents([.height(360), .medium])
                 .presentationDragIndicator(.visible)
         }
     }
@@ -69,6 +84,7 @@ struct RootView: View {
             Group {
                 PhotosDeckView(
                     isActiveTab: selectedTab == .photos,
+                    isSuspendedByModal: isSuspendedByModal,
                     onImmersionChanged: { hidden in
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
                             isTabBarHidden = hidden
@@ -87,6 +103,7 @@ struct RootView: View {
 
                 VideoFeedView(
                     isActiveTab: selectedTab == .videos,
+                    isSuspendedByModal: isSuspendedByModal,
                     onOpenBatchSize: {
                         showBatchSizeSheet = true
                     },

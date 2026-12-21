@@ -78,7 +78,9 @@ struct HeartBurstOverlay: View {
                         )
                         .opacity(fadeOut ? 0 : (isExpanded ? 0.95 : 0))
                         .animation(
-                            .spring(response: 0.46, dampingFraction: 0.62).delay(particle.delay),
+                            isExpanded
+                                ? .spring(response: 0.46, dampingFraction: 0.62).delay(particle.delay)
+                                : nil,
                             value: isExpanded
                         )
                 }
@@ -110,17 +112,29 @@ struct HeartBurstOverlay: View {
         .onDisappear {
             animationTask?.cancel()
             animationTask = nil
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                burstSession = nil
+                isExpanded = false
+                showGlow = false
+                fadeOut = false
+            }
         }
     }
 
     private func playBurst(sessionID: UUID) {
         animationTask?.cancel()
 
-        // Reset animation state before starting the new burst
-        burstSession = sessionID
-        isExpanded = false
-        showGlow = false
-        fadeOut = false
+        // Reset animation state immediately without animating a retraction back to center.
+        var resetTx = Transaction()
+        resetTx.disablesAnimations = true
+        withTransaction(resetTx) {
+            burstSession = sessionID
+            isExpanded = false
+            showGlow = false
+            fadeOut = false
+        }
 
         animationTask = Task { @MainActor in
             await Task.yield()

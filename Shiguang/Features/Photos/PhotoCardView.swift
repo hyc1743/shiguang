@@ -26,9 +26,11 @@ struct PhotoCardView: View {
     let isNearTop: Bool
     let canGoBack: Bool
     let canUndo: Bool
+    let isQueuedForDelete: Bool
+    let isLivePlaybackAllowed: Bool
+    let liveStopSignal: UUID?
     let dragFeedback: CardDragFeedback
     let heartBurstTrigger: UUID?
-    let livePlaySignal: UUID?
     let onImageLoaded: (String, UIImage) -> Void
     let onToggleFavorite: () -> Void
     let onTapDelete: () -> Void
@@ -36,7 +38,6 @@ struct PhotoCardView: View {
     let onOpenDetail: () -> Void
     let onSingleTapImage: () -> Void
     let onDoubleTapImage: () -> Void
-    let onRequestLivePlayback: () -> Void
 
     @State private var loadedImage: UIImage?
     @State private var loadFailed: Bool = false
@@ -48,11 +49,20 @@ struct PhotoCardView: View {
     @State private var isShowingLiveOverlay: Bool = false
     @State private var heartBounce: Bool = false
     @State private var liveTask: Task<Void, Never>?
+    @GestureState private var isLiveLongPressing: Bool = false
+    @State private var suppressTapAfterLiveLongPress: Bool = false
+    @State private var tapSuppressResetTask: Task<Void, Never>?
 
     private let cardCornerRadius: CGFloat = 28
 
     private var prefersContainedDisplay: Bool {
-        item.category == .screenshots || item.aspectRatio > 1.18 || item.aspectRatio < 0.48
+        let ratio: CGFloat
+        if let image = loadedImage, image.size.height > 0, image.size.width > 0 {
+            ratio = image.size.width / image.size.height
+        } else {
+            ratio = item.aspectRatio
+        }
+        return item.category == .screenshots || ratio > 1.18 || ratio < 0.48
     }
 
     var body: some View {
@@ -66,17 +76,19 @@ struct PhotoCardView: View {
 
                 cardMediaContent(size: size)
 
-                if isTopCard && isShowingLiveOverlay, let livePhoto {
+                if isTopCard && isShowingLiveOverlay, let livePhoto, let playToken = activePlayToken {
                     LivePhotoView(
                         livePhoto: livePhoto,
-                        playToken: activePlayToken,
-                        onPlaybackEnded: {
+                        playToken: playToken,
+                        onPlaybackEnded: { endedToken in
+                            guard activePlayToken == endedToken else { return }
                             withAnimation(.easeOut(duration: 0.22)) {
                                 isShowingLiveOverlay = false
                                 activePlayToken = nil
                             }
                         }
                     )
+                    .id(playToken)
                     .frame(width: size.width, height: size.height)
                     .background(Color.black.opacity(0.28))
                     .transition(.opacity)
@@ -109,6 +121,36 @@ struct PhotoCardView: View {
                 if isTopCard {
                     dragStatusOverlay
                         .allowsHitTesting(false)
+                }
+
+                if isTopCard && isQueuedForDelete {
+                    VStack {
+                        HStack {
+                            HStack(spacing: 5) {
+                                Image(systemName: "trash.fill")
+                                    .font(.system(size: 11, weight: .bold))
+                                Text("待删")
+                                    .font(.system(size: 12, weight: .bold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(DesignTokens.destructiveRed.opacity(0.88))
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(Color.white.opacity(0.28), lineWidth: 0.7)
+                                    )
+                            )
+                            .padding(.top, 16)
+                            .padding(.leading, 16)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
 
                 if isTopCard && isLoadingLivePhoto {
@@ -180,9 +222,30 @@ struct PhotoCardView: View {
                 guard isTopCard || isNearTop else { return }
                 await loadLocation()
             }
-            .onChange(of: livePlaySignal) { newValue in
-                guard isTopCard, item.isLivePhoto, newValue != nil else { return }
-                startLivePhotoPlayback()
+            .onChange(of: isLiveLongPressing) { pressing in
+                guard isTopCard && item.isLivePhoto else { return }
+                if pressing {
+                    guard isLivePlaybackAllowed else { return }
+                    tapSuppressResetTask?.cancel()
+                    suppressTapAfterLiveLongPress = true
+                    HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                    startLivePhotoPlayback()
+                } else if suppressTapAfterLiveLongPress {
+                    tapSuppressResetTask?.cancel()
+                    tapSuppressResetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                        guard !Task.isCancelled else { return }
+                        suppressTapAfterLiveLongPress = false
+                    }
+                }
+            }
+            .onChange(of: isLivePlaybackAllowed) { allowed in
+                if !allowed {
+                    stopLivePhotoPlayback()
+                }
+            }
+            .onChange(of: liveStopSignal) { _ in
+                stopLivePhotoPlayback()
             }
             .onChange(of: item.id) { _ in
                 stopLivePhotoPlayback()
@@ -235,11 +298,20 @@ struct PhotoCardView: View {
                             guard isTopCard else { return }
                             switch result {
                             case .first:
+                                suppressTapAfterLiveLongPress = false
                                 onDoubleTapImage()
                             case .second:
+                                if suppressTapAfterLiveLongPress {
+                                    suppressTapAfterLiveLongPress = false
+                                    return
+                                }
                                 onSingleTapImage()
                             }
                         }
+                )
+                .livePhotoMediaLongPress(
+                    enabled: isTopCard && item.isLivePhoto && isLivePlaybackAllowed,
+                    isPressing: $isLiveLongPressing
                 )
             } else if loadFailed {
                 VStack(spacing: 12) {
@@ -286,7 +358,9 @@ struct PhotoCardView: View {
 
                     if item.isLivePhoto {
                         Button {
-                            onRequestLivePlayback()
+                            guard isTopCard, isLivePlaybackAllowed else { return }
+                            HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                            startLivePhotoPlayback()
                         } label: {
                             HStack(spacing: 3) {
                                 Image(systemName: "livephoto")
@@ -555,6 +629,7 @@ struct PhotoCardView: View {
     }
 
     private func startLivePhotoPlayback() {
+        guard isTopCard, item.isLivePhoto, isLivePlaybackAllowed else { return }
         liveTask?.cancel()
         let currentID = item.id
         let asset = item.asset
@@ -574,7 +649,12 @@ struct PhotoCardView: View {
                 for: asset,
                 targetSize: CGSize(width: maxDim, height: maxDim)
             )
-            guard !Task.isCancelled, item.id == currentID else { return }
+            guard !Task.isCancelled, item.id == currentID, isTopCard, isLivePlaybackAllowed else {
+                if item.id == currentID {
+                    isLoadingLivePhoto = false
+                }
+                return
+            }
             isLoadingLivePhoto = false
             guard let fetched else { return }
             livePhoto = fetched
@@ -588,8 +668,33 @@ struct PhotoCardView: View {
     private func stopLivePhotoPlayback() {
         liveTask?.cancel()
         liveTask = nil
+        tapSuppressResetTask?.cancel()
+        tapSuppressResetTask = nil
+        suppressTapAfterLiveLongPress = false
         isLoadingLivePhoto = false
         activePlayToken = nil
         isShowingLiveOverlay = false
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func livePhotoMediaLongPress(
+        enabled: Bool,
+        isPressing: GestureState<Bool>
+    ) -> some View {
+        if enabled {
+            self.simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.32, maximumDistance: 14)
+                    .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
+                    .updating(isPressing) { value, state, _ in
+                        if case .second(true, _) = value {
+                            state = true
+                        }
+                    }
+            )
+        } else {
+            self
+        }
     }
 }

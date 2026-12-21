@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CoreLocation
 import Foundation
 import ImageIO
 import Photos
@@ -14,16 +15,27 @@ final class PhotoLibraryService: ObservableObject {
     private let fileSizeCache = FileSizeCache()
     private nonisolated let changeObserverProxy = PhotoLibraryChangeProxy()
     private var isObservingChanges = false
+    private var revisionDebounceTask: Task<Void, Never>?
 
     init() {
         let initialStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         self.authorizationState = Self.mapAuthorizationStatus(initialStatus)
         changeObserverProxy.onChange = { [weak self] in
             Task { @MainActor [weak self] in
-                self?.libraryRevision += 1
+                self?.scheduleLibraryRevisionIncrement()
             }
         }
         registerChangeObserverIfNeeded()
+    }
+
+    private func scheduleLibraryRevisionIncrement() {
+        guard revisionDebounceTask == nil else { return }
+        revisionDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.revisionDebounceTask = nil
+            self.libraryRevision += 1
+        }
     }
 
     deinit {
@@ -216,9 +228,11 @@ final class PhotoLibraryService: ObservableObject {
         let interval = Self.dayInterval(for: date)
         let options = PHFetchOptions()
         options.predicate = NSPredicate(
-            format: "creationDate >= %@ AND creationDate < %@",
+            format: "creationDate >= %@ AND creationDate < %@ AND (mediaType == %d OR mediaType == %d)",
             interval.start as NSDate,
-            interval.end as NSDate
+            interval.end as NSDate,
+            PHAssetMediaType.image.rawValue,
+            PHAssetMediaType.video.rawValue
         )
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
 
@@ -345,86 +359,161 @@ final class PhotoLibraryService: ObservableObject {
         contentMode: PHImageContentMode = .aspectFit,
         allowNetwork: Bool = true
     ) async -> UIImage? {
+        guard !Task.isCancelled else { return nil }
         let safeSize = Self.sanitizedTargetSize(targetSize)
         let options = makeImageOptions(targetSize: safeSize, allowNetwork: allowNetwork)
+        let manager = imageManager
+        let cancellation = ImageRequestCancellation(manager: manager)
+        let once = ResumeOnce<UIImage?>()
 
-        return await withCheckedContinuation { continuation in
-            let once = ResumeOnce(continuation)
-            imageManager.requestImage(
-                for: asset,
-                targetSize: safeSize,
-                contentMode: contentMode,
-                options: options
-            ) { image, info in
-                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
-                let hasError = info?[PHImageErrorKey] != nil
-
-                if isDegraded && !isCancelled && !hasError {
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.attach(continuation)
+                if Task.isCancelled {
+                    once.resume(returning: nil)
                     return
                 }
-                once.resume(returning: isCancelled ? nil : image)
+                let requestID = manager.requestImage(
+                    for: asset,
+                    targetSize: safeSize,
+                    contentMode: contentMode,
+                    options: options
+                ) { image, info in
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    let hasError = info?[PHImageErrorKey] != nil
+
+                    if isDegraded && !isCancelled && !hasError {
+                        return
+                    }
+                    once.resume(returning: isCancelled ? nil : image)
+                }
+                cancellation.setRequestID(requestID)
             }
+        } onCancel: {
+            cancellation.cancel()
+            once.resume(returning: nil)
         }
     }
 
     func requestLivePhoto(for asset: PHAsset, targetSize: CGSize) async -> PHLivePhoto? {
-        guard asset.mediaSubtypes.contains(.photoLive) else { return nil }
+        guard !Task.isCancelled, asset.mediaSubtypes.contains(.photoLive) else { return nil }
         let safeSize = Self.sanitizedTargetSize(targetSize)
         let options = PHLivePhotoRequestOptions()
         options.deliveryMode = .highQualityFormat
         options.isNetworkAccessAllowed = true
+        let manager = imageManager
+        let cancellation = ImageRequestCancellation(manager: manager)
+        let once = ResumeOnce<PHLivePhoto?>()
 
-        return await withCheckedContinuation { continuation in
-            let once = ResumeOnce(continuation)
-            imageManager.requestLivePhoto(
-                for: asset,
-                targetSize: safeSize,
-                contentMode: .aspectFit,
-                options: options
-            ) { livePhoto, info in
-                let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
-                let hasError = info?[PHImageErrorKey] != nil
-
-                if isDegraded && !isCancelled && !hasError {
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.attach(continuation)
+                if Task.isCancelled {
+                    once.resume(returning: nil)
                     return
                 }
-                once.resume(returning: isCancelled ? nil : livePhoto)
+                let requestID = manager.requestLivePhoto(
+                    for: asset,
+                    targetSize: safeSize,
+                    contentMode: .aspectFit,
+                    options: options
+                ) { livePhoto, info in
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    let hasError = info?[PHImageErrorKey] != nil
+
+                    if isDegraded && !isCancelled && !hasError {
+                        return
+                    }
+                    once.resume(returning: isCancelled ? nil : livePhoto)
+                }
+                cancellation.setRequestID(requestID)
             }
+        } onCancel: {
+            cancellation.cancel()
+            once.resume(returning: nil)
         }
     }
 
     func requestPlayerItem(for asset: PHAsset) async -> AVPlayerItem? {
-        guard asset.mediaType == .video else { return nil }
+        guard !Task.isCancelled, asset.mediaType == .video else { return nil }
         let options = PHVideoRequestOptions()
         options.deliveryMode = .automatic
         options.version = .current
         options.isNetworkAccessAllowed = true
+        let manager = imageManager
+        let cancellation = ImageRequestCancellation(manager: manager)
+        let once = ResumeOnce<AVPlayerItem?>()
 
-        return await withCheckedContinuation { continuation in
-            let once = ResumeOnce(continuation)
-            imageManager.requestPlayerItem(forVideo: asset, options: options) { playerItem, info in
-                let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
-                once.resume(returning: isCancelled ? nil : playerItem)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.attach(continuation)
+                if Task.isCancelled {
+                    once.resume(returning: nil)
+                    return
+                }
+                let requestID = manager.requestPlayerItem(forVideo: asset, options: options) { playerItem, info in
+                    let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    once.resume(returning: isCancelled ? nil : playerItem)
+                }
+                cancellation.setRequestID(requestID)
             }
+        } onCancel: {
+            cancellation.cancel()
+            once.resume(returning: nil)
         }
     }
 
     func requestShareItems(for asset: PHAsset) async -> [Any] {
+        guard !Task.isCancelled else { return [] }
+
+        let resources = await Task.detached(priority: .utility) { () -> [PHAssetResource] in
+            let shareRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ShiguangShare", isDirectory: true)
+            Self.cleanupStaleShareFiles(in: shareRoot, olderThan: 600)
+            return PHAssetResource.assetResources(for: asset)
+        }.value
+
+        guard !Task.isCancelled else { return [] }
+
         if asset.mediaType == .video {
-            if let exportedURL = await exportVideoToTemporaryURL(asset: asset) {
-                return [exportedURL]
+            let candidates: [PHAssetResource] = [
+                resources.first(where: { $0.type == .fullSizeVideo }),
+                resources.first(where: { $0.type == .video })
+            ].compactMap { $0 }
+
+            for resource in candidates {
+                guard !Task.isCancelled else { return [] }
+                if let exportedURL = await exportResourceToTemporaryURL(resource: resource, fallbackName: "video.mov") {
+                    return [exportedURL]
+                }
             }
-            if let avURL = await requestVideoAssetURL(for: asset) {
+
+            if !Task.isCancelled, let avURL = await requestVideoAssetURL(for: asset) {
                 return [avURL]
             }
             return []
         }
 
+        let imageCandidates: [PHAssetResource] = [
+            resources.first(where: { $0.type == .fullSizePhoto }),
+            resources.first(where: { $0.type == .photo }),
+            resources.first(where: { $0.type == .alternatePhoto })
+        ].compactMap { $0 }
+
+        for resource in imageCandidates {
+            guard !Task.isCancelled else { return [] }
+            if let exportedURL = await exportResourceToTemporaryURL(resource: resource, fallbackName: "photo.jpg") {
+                return [exportedURL]
+            }
+        }
+
+        guard !Task.isCancelled else { return [] }
+        // Bounded fallback avoids decoding 48MP/ProRAW bitmaps into memory on low-RAM devices.
         if let image = await requestImage(
             for: asset,
-            targetSize: PHImageManagerMaximumSize,
+            targetSize: CGSize(width: 2_048, height: 2_048),
             contentMode: .aspectFit,
             allowNetwork: true
         ) {
@@ -433,44 +522,81 @@ final class PhotoLibraryService: ObservableObject {
         return []
     }
 
-    private func exportVideoToTemporaryURL(asset: PHAsset) async -> URL? {
-        let resources = PHAssetResource.assetResources(for: asset)
-        let preferredResource = resources.first(where: { $0.type == .fullSizeVideo })
-            ?? resources.first(where: { $0.type == .video })
-        guard let resource = preferredResource else { return nil }
+    private func exportResourceToTemporaryURL(
+        resource: PHAssetResource,
+        fallbackName: String
+    ) async -> URL? {
+        guard !Task.isCancelled else { return nil }
 
         let shareRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("ShiguangShare", isDirectory: true)
-        Self.cleanupStaleShareFiles(in: shareRoot, olderThan: 3_600)
+        let dirURL = shareRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
 
-        let dirURL = shareRoot
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        } catch {
+        let rawName = resource.originalFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = rawName.isEmpty ? fallbackName : (rawName as NSString).lastPathComponent
+        let safeName = (baseName.isEmpty || baseName == "." || baseName == "..") ? fallbackName : baseName
+        let fileURL = dirURL.appendingPathComponent(safeName)
+
+        let fileHandle: FileHandle? = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+                guard fm.createFile(atPath: fileURL.path, contents: nil) else {
+                    try? fm.removeItem(at: dirURL)
+                    return nil
+                }
+                return try FileHandle(forWritingTo: fileURL)
+            } catch {
+                try? fm.removeItem(at: dirURL)
+                return nil
+            }
+        }.value
+
+        guard let fileHandle else { return nil }
+        guard !Task.isCancelled else {
+            try? fileHandle.close()
+            try? FileManager.default.removeItem(at: dirURL)
             return nil
         }
 
-        let rawName = resource.originalFilename.trimmingCharacters(in: .whitespacesAndNewlines)
-        let safeName = rawName.isEmpty ? "video.mov" : (rawName as NSString).lastPathComponent
-        let fileURL = dirURL.appendingPathComponent(safeName)
-
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
+        let cancellation = AssetResourceCancellation()
+        let writer = StreamingFileWriter(handle: fileHandle)
+        let once = ResumeOnce<URL?>()
 
-        return await withCheckedContinuation { continuation in
-            let once = ResumeOnce(continuation)
-            PHAssetResourceManager.default().writeData(
-                for: resource,
-                toFile: fileURL,
-                options: options
-            ) { error in
-                if error != nil {
-                    try? FileManager.default.removeItem(at: dirURL)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.attach(continuation)
+                if Task.isCancelled {
+                    writer.closeAndDelete(directory: dirURL)
                     once.resume(returning: nil)
-                } else {
-                    once.resume(returning: fileURL)
+                    return
                 }
+                let requestID = PHAssetResourceManager.default().requestData(
+                    for: resource,
+                    options: options,
+                    dataReceivedHandler: { chunk in
+                        writer.append(chunk)
+                    },
+                    completionHandler: { error in
+                        let didWriteCleanly = writer.finish(succeeded: error == nil)
+                        if didWriteCleanly && !Task.isCancelled {
+                            if !once.resume(returning: fileURL) {
+                                try? FileManager.default.removeItem(at: dirURL)
+                            }
+                        } else {
+                            try? FileManager.default.removeItem(at: dirURL)
+                            once.resume(returning: nil)
+                        }
+                    }
+                )
+                cancellation.setRequestID(requestID)
+            }
+        } onCancel: {
+            cancellation.cancel()
+            if once.resume(returning: nil) {
+                writer.closeAndDelete(directory: dirURL)
             }
         }
     }
@@ -494,21 +620,35 @@ final class PhotoLibraryService: ObservableObject {
     }
 
     private func requestVideoAssetURL(for asset: PHAsset) async -> URL? {
+        guard !Task.isCancelled else { return nil }
         let options = PHVideoRequestOptions()
         options.deliveryMode = .highQualityFormat
         options.version = .current
         options.isNetworkAccessAllowed = true
+        let manager = imageManager
+        let cancellation = ImageRequestCancellation(manager: manager)
+        let once = ResumeOnce<URL?>()
 
-        return await withCheckedContinuation { continuation in
-            let once = ResumeOnce(continuation)
-            imageManager.requestAVAsset(forVideo: asset, options: options) { avAsset, _, info in
-                let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
-                guard !isCancelled, let urlAsset = avAsset as? AVURLAsset else {
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.attach(continuation)
+                if Task.isCancelled {
                     once.resume(returning: nil)
                     return
                 }
-                once.resume(returning: urlAsset.url)
+                let requestID = manager.requestAVAsset(forVideo: asset, options: options) { avAsset, _, info in
+                    let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    guard !isCancelled, let urlAsset = avAsset as? AVURLAsset else {
+                        once.resume(returning: nil)
+                        return
+                    }
+                    once.resume(returning: urlAsset.url)
+                }
+                cancellation.setRequestID(requestID)
             }
+        } onCancel: {
+            cancellation.cancel()
+            once.resume(returning: nil)
         }
     }
 
@@ -597,8 +737,14 @@ final class PhotoLibraryService: ObservableObject {
         let fileSizeBytes = await sizeTask
         let fileName = await fileNameTask
         let location = asset.location
+        let validCoordinate: CLLocationCoordinate2D?
+        if let location, CLLocationCoordinate2DIsValid(location.coordinate) {
+            validCoordinate = location.coordinate
+        } else {
+            validCoordinate = nil
+        }
         let altitudeMeters: Double?
-        if let location, location.verticalAccuracy >= 0, location.altitude.isFinite {
+        if let location, validCoordinate != nil, location.verticalAccuracy >= 0, location.altitude.isFinite {
             altitudeMeters = location.altitude
         } else {
             altitudeMeters = nil
@@ -619,24 +765,38 @@ final class PhotoLibraryService: ObservableObject {
             fileSizeBytes: fileSizeBytes,
             fileSizeText: Formatters.formatBytes(fileSizeBytes),
             duration: item.isVideo ? item.duration : nil,
-            coordinate: location?.coordinate,
+            coordinate: validCoordinate,
             altitudeMeters: altitudeMeters,
             isVideo: item.isVideo
         )
     }
 
     private func requestImageData(for asset: PHAsset) async -> Data? {
+        guard !Task.isCancelled else { return nil }
         let options = PHImageRequestOptions()
         options.deliveryMode = .highQualityFormat
         options.version = .current
         options.isNetworkAccessAllowed = true
+        let manager = imageManager
+        let cancellation = ImageRequestCancellation(manager: manager)
+        let once = ResumeOnce<Data?>()
 
-        return await withCheckedContinuation { continuation in
-            let once = ResumeOnce(continuation)
-            imageManager.requestImageDataAndOrientation(for: asset, options: options) { data, _, _, info in
-                let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
-                once.resume(returning: isCancelled ? nil : data)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.attach(continuation)
+                if Task.isCancelled {
+                    once.resume(returning: nil)
+                    return
+                }
+                let requestID = manager.requestImageDataAndOrientation(for: asset, options: options) { data, _, _, info in
+                    let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    once.resume(returning: isCancelled ? nil : data)
+                }
+                cancellation.setRequestID(requestID)
             }
+        } onCancel: {
+            cancellation.cancel()
+            once.resume(returning: nil)
         }
     }
 
@@ -722,6 +882,13 @@ final class PhotoLibraryService: ObservableObject {
     // MARK: - Mutations
 
     func setFavorite(_ isFavorite: Bool, for asset: PHAsset) async throws {
+        guard asset.canPerform(.properties) else {
+            throw NSError(
+                domain: "io.github.hyc1743.shiguang.photo",
+                code: 1001,
+                userInfo: [NSLocalizedDescriptionKey: "此项目为只读资源，无法修改收藏状态"]
+            )
+        }
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetChangeRequest(for: asset)
             request.isFavorite = isFavorite
@@ -739,26 +906,31 @@ final class PhotoLibraryService: ObservableObject {
         }
 
         let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: uniqueIDs, options: nil)
-        var existingAssets: [PHAsset] = []
-        var existingIDs: [String] = []
-        existingAssets.reserveCapacity(fetchResult.count)
-        existingIDs.reserveCapacity(fetchResult.count)
+        var deletableAssets: [PHAsset] = []
+        var deletableIDs: [String] = []
+        var nonDeletableCount = 0
+        deletableAssets.reserveCapacity(fetchResult.count)
+        deletableIDs.reserveCapacity(fetchResult.count)
         fetchResult.enumerateObjects { asset, _, _ in
-            existingAssets.append(asset)
-            existingIDs.append(asset.localIdentifier)
+            if asset.canPerform(.delete) {
+                deletableAssets.append(asset)
+                deletableIDs.append(asset.localIdentifier)
+            } else {
+                nonDeletableCount += 1
+            }
         }
 
-        let missingCount = uniqueIDs.count - existingIDs.count
-        guard !existingAssets.isEmpty else {
-            return ([], missingCount)
+        // Missing (already-deleted) IDs are not treated as delete failures.
+        guard !deletableAssets.isEmpty else {
+            return ([], nonDeletableCount)
         }
 
         try await PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.deleteAssets(existingAssets as NSArray)
+            PHAssetChangeRequest.deleteAssets(deletableAssets as NSArray)
         }
 
-        fileSizeCache.removeValues(for: existingIDs)
-        return (deletedIDs: existingIDs, failedCount: missingCount)
+        fileSizeCache.removeValues(for: deletableIDs)
+        return (deletedIDs: deletableIDs, failedCount: nonDeletableCount)
     }
 }
 
@@ -783,17 +955,151 @@ private struct ExtractedExif: Sendable {
 private final class ResumeOnce<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<T, Never>?
+    private var hasPendingResult = false
+    private var pendingResult: T?
 
-    init(_ continuation: CheckedContinuation<T, Never>) {
+    func attach(_ continuation: CheckedContinuation<T, Never>) {
+        lock.lock()
+        if hasPendingResult, let value = pendingResult {
+            hasPendingResult = false
+            pendingResult = nil
+            lock.unlock()
+            continuation.resume(returning: value)
+            return
+        }
         self.continuation = continuation
+        lock.unlock()
     }
 
-    func resume(returning value: T) {
+    @discardableResult
+    func resume(returning value: T) -> Bool {
         lock.lock()
-        let pending = continuation
-        continuation = nil
+        if let pending = continuation {
+            continuation = nil
+            lock.unlock()
+            pending.resume(returning: value)
+            return true
+        }
+        guard !hasPendingResult else {
+            lock.unlock()
+            return false
+        }
+        hasPendingResult = true
+        pendingResult = value
         lock.unlock()
-        pending?.resume(returning: value)
+        return true
+    }
+}
+
+private final class ImageRequestCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var manager: PHImageManager?
+    private var requestID: PHImageRequestID?
+    private var isCancelled = false
+
+    init(manager: PHImageManager) {
+        self.manager = manager
+    }
+
+    func setRequestID(_ id: PHImageRequestID) {
+        lock.lock()
+        if isCancelled {
+            let mgr = manager
+            lock.unlock()
+            mgr?.cancelImageRequest(id)
+            return
+        }
+        requestID = id
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let id = requestID
+        requestID = nil
+        let mgr = manager
+        lock.unlock()
+        if let id {
+            mgr?.cancelImageRequest(id)
+        }
+    }
+}
+
+private final class AssetResourceCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requestID: PHAssetResourceDataRequestID?
+    private var isCancelled = false
+
+    func setRequestID(_ id: PHAssetResourceDataRequestID) {
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            PHAssetResourceManager.default().cancelDataRequest(id)
+            return
+        }
+        requestID = id
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let id = requestID
+        requestID = nil
+        lock.unlock()
+        if let id {
+            PHAssetResourceManager.default().cancelDataRequest(id)
+        }
+    }
+}
+
+private final class StreamingFileWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var hasWriteError = false
+    private var didClose = false
+
+    init(handle: FileHandle) {
+        self.handle = handle
+    }
+
+    func append(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !didClose, !hasWriteError, let handle else { return }
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            hasWriteError = true
+        }
+    }
+
+    func finish(succeeded: Bool) -> Bool {
+        lock.lock()
+        guard !didClose else {
+            let ok = succeeded && !hasWriteError
+            lock.unlock()
+            return ok
+        }
+        didClose = true
+        let currentHandle = handle
+        handle = nil
+        let ok = succeeded && !hasWriteError
+        lock.unlock()
+        try? currentHandle?.close()
+        return ok
+    }
+
+    func closeAndDelete(directory: URL) {
+        lock.lock()
+        let currentHandle = handle
+        handle = nil
+        didClose = true
+        hasWriteError = true
+        lock.unlock()
+        try? currentHandle?.close()
+        try? FileManager.default.removeItem(at: directory)
     }
 }
 

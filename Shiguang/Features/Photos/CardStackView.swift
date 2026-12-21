@@ -16,6 +16,9 @@ struct CardStackView: View {
     let currentIndex: Int
     let batchID: UUID
     let canUndo: Bool
+    let queuedDeleteIDs: Set<String>
+    let isLivePlaybackAllowed: Bool
+    let liveStopSignal: UUID?
     let heartBurstTrigger: UUID?
     let hapticsEnabled: Bool
     let undoEvent: CardUndoEvent?
@@ -32,10 +35,9 @@ struct CardStackView: View {
     @State private var lockedAxis: Axis? = nil
     @State private var fanProgress: CGFloat = 0
     @State private var exitingCards: [ExitingCard] = []
+    @State private var loadedImages: [String: UIImage] = [:]
     @State private var restoreOffset: CGSize = .zero
     @State private var restoreOpacity: Double = 1.0
-    @State private var livePlaySignal: UUID? = nil
-    @State private var suppressNextSingleTap: Bool = false
     @State private var lastHandledUndoID: UUID? = nil
 
     private let deleteThreshold: CGFloat = -110
@@ -52,6 +54,7 @@ struct CardStackView: View {
     private struct ExitingCard: Identifiable {
         let id: UUID
         let item: MediaItem
+        let image: UIImage?
         var offset: CGSize
         var rotation: Double
         var scale: CGFloat
@@ -89,17 +92,20 @@ struct CardStackView: View {
                         isNearTop: true,
                         canGoBack: currentIndex - 1 > 0,
                         canUndo: canUndo,
+                        isQueuedForDelete: queuedDeleteIDs.contains(prevItem.id),
+                        isLivePlaybackAllowed: false,
+                        liveStopSignal: liveStopSignal,
                         dragFeedback: .idle,
                         heartBurstTrigger: nil,
-                        livePlaySignal: nil,
-                        onImageLoaded: { _, _ in },
+                        onImageLoaded: { id, image in
+                            cacheLoadedImage(id: id, image: image)
+                        },
                         onToggleFavorite: {},
                         onTapDelete: {},
                         onTapUndo: {},
                         onOpenDetail: {},
                         onSingleTapImage: {},
-                        onDoubleTapImage: {},
-                        onRequestLivePlayback: {}
+                        onDoubleTapImage: {}
                     )
                     .scaleEffect(0.92 + 0.08 * peekProgress)
                     .offset(x: -stageSize.width * 0.42 * (1 - peekProgress))
@@ -129,17 +135,20 @@ struct CardStackView: View {
                         isNearTop: depth == 1,
                         canGoBack: canGoBack,
                         canUndo: canUndo,
+                        isQueuedForDelete: queuedDeleteIDs.contains(item.id),
+                        isLivePlaybackAllowed: false,
+                        liveStopSignal: liveStopSignal,
                         dragFeedback: .idle,
                         heartBurstTrigger: nil,
-                        livePlaySignal: nil,
-                        onImageLoaded: { _, _ in },
+                        onImageLoaded: { id, image in
+                            cacheLoadedImage(id: id, image: image)
+                        },
                         onToggleFavorite: {},
                         onTapDelete: {},
                         onTapUndo: {},
                         onOpenDetail: {},
                         onSingleTapImage: {},
-                        onDoubleTapImage: {},
-                        onRequestLivePlayback: {}
+                        onDoubleTapImage: {}
                     )
                     .scaleEffect(scale * (0.9 + 0.1 * fanProgress))
                     .rotationEffect(.degrees(fanRotation * (1 - Double(promoteProgress * 0.6))))
@@ -160,10 +169,15 @@ struct CardStackView: View {
                         isNearTop: false,
                         canGoBack: canGoBack,
                         canUndo: canUndo,
+                        isQueuedForDelete: queuedDeleteIDs.contains(topItem.id),
+                        isLivePlaybackAllowed: isLivePlaybackAllowed,
+                        liveStopSignal: liveStopSignal,
                         dragFeedback: feedback,
                         heartBurstTrigger: heartBurstTrigger,
-                        livePlaySignal: livePlaySignal,
-                        onImageLoaded: onImageLoaded,
+                        onImageLoaded: { id, image in
+                            cacheLoadedImage(id: id, image: image)
+                            onImageLoaded(id, image)
+                        },
                         onToggleFavorite: { onToggleFavorite(topItem) },
                         onTapDelete: {
                             launchExitingCard(
@@ -179,20 +193,10 @@ struct CardStackView: View {
                         onTapUndo: onTapUndo,
                         onOpenDetail: { onOpenDetail(topItem) },
                         onSingleTapImage: {
-                            if suppressNextSingleTap {
-                                suppressNextSingleTap = false
-                                return
-                            }
                             onEnterImmersion(topItem)
                         },
                         onDoubleTapImage: {
-                            suppressNextSingleTap = false
                             onToggleFavorite(topItem)
-                        },
-                        onRequestLivePlayback: {
-                            guard topItem.isLivePhoto else { return }
-                            HapticService.impact(.light, enabled: hapticsEnabled)
-                            livePlaySignal = UUID()
                         }
                     )
                     .id(topItem.id)
@@ -203,44 +207,19 @@ struct CardStackView: View {
                         y: dragOffset.height + restoreOffset.height + (1 - fanProgress) * 34
                     )
                     .opacity(Double(fanProgress) * restoreOpacity)
-                    .livePhotoLongPress(enabled: topItem.isLivePhoto) {
-                        suppressNextSingleTap = true
-                        HapticService.impact(.light, enabled: hapticsEnabled)
-                        livePlaySignal = UUID()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                            suppressNextSingleTap = false
-                        }
-                    }
                     .gesture(makeDragGesture(topItem: topItem, canGoBack: canGoBack, stageSize: stageSize))
                     .zIndex(20)
                 }
 
-                // Flying exiting cards so rapid swipes feel fluid and never stall.
+                // Flying exiting cards reuse cached UIImage so rapid swipes never flash spinners.
                 ForEach(exitingCards) { card in
-                    PhotoCardView(
-                        item: card.item,
-                        isTopCard: false,
-                        isNearTop: false,
-                        canGoBack: false,
-                        canUndo: false,
-                        dragFeedback: .idle,
-                        heartBurstTrigger: nil,
-                        livePlaySignal: nil,
-                        onImageLoaded: { _, _ in },
-                        onToggleFavorite: {},
-                        onTapDelete: {},
-                        onTapUndo: {},
-                        onOpenDetail: {},
-                        onSingleTapImage: {},
-                        onDoubleTapImage: {},
-                        onRequestLivePlayback: {}
-                    )
-                    .scaleEffect(card.scale)
-                    .rotationEffect(.degrees(card.rotation))
-                    .offset(card.offset)
-                    .opacity(card.opacity)
-                    .allowsHitTesting(false)
-                    .zIndex(30)
+                    ExitingCardSnapshotView(item: card.item, image: card.image)
+                        .scaleEffect(card.scale)
+                        .rotationEffect(.degrees(card.rotation))
+                        .offset(card.offset)
+                        .opacity(card.opacity)
+                        .allowsHitTesting(false)
+                        .zIndex(30)
                 }
             }
             .frame(width: stageSize.width, height: stageSize.height)
@@ -257,10 +236,12 @@ struct CardStackView: View {
                 dragOffset = .zero
                 lockedAxis = nil
                 exitingCards.removeAll()
-                livePlaySignal = nil
-                suppressNextSingleTap = false
+                loadedImages.removeAll()
                 lastHandledUndoID = nil
                 triggerFanOut()
+            }
+            .onChange(of: currentIndex) { _ in
+                pruneLoadedImages()
             }
             .onChange(of: undoEvent) { event in
                 guard let event, lastHandledUndoID != event.id else { return }
@@ -423,6 +404,7 @@ struct CardStackView: View {
         let entry = ExitingCard(
             id: exitID,
             item: item,
+            image: loadedImages[item.id],
             offset: startOffset,
             rotation: startRotation,
             scale: 1.0,
@@ -443,7 +425,25 @@ struct CardStackView: View {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
             exitingCards.removeAll { $0.id == exitID }
+            pruneLoadedImages()
         }
+    }
+
+    private func cacheLoadedImage(id: String, image: UIImage) {
+        loadedImages[id] = image
+        pruneLoadedImages()
+    }
+
+    private func pruneLoadedImages() {
+        var keepIDs = Set(exitingCards.map(\.item.id))
+        let start = max(0, currentIndex - 1)
+        let end = min(items.count, currentIndex + 4)
+        if start < end {
+            for item in items[start..<end] {
+                keepIDs.insert(item.id)
+            }
+        }
+        loadedImages = loadedImages.filter { keepIDs.contains($0.key) }
     }
 
     private func playUndoEntrance(direction: CardUndoDirection, stageSize: CGSize) {
@@ -462,18 +462,63 @@ struct CardStackView: View {
     }
 }
 
-private extension View {
-    @ViewBuilder
-    func livePhotoLongPress(enabled: Bool, action: @escaping () -> Void) -> some View {
-        if enabled {
-            self.simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.32, maximumDistance: 14)
-                    .onEnded { _ in
-                        action()
-                    }
-            )
+private struct ExitingCardSnapshotView: View {
+    let item: MediaItem
+    let image: UIImage?
+
+    private let cardCornerRadius: CGFloat = 28
+
+    private var prefersContainedDisplay: Bool {
+        let ratio: CGFloat
+        if let image, image.size.height > 0, image.size.width > 0 {
+            ratio = image.size.width / image.size.height
         } else {
-            self
+            ratio = item.aspectRatio
+        }
+        return item.category == .screenshots || ratio > 1.18 || ratio < 0.48
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+
+            ZStack {
+                RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                    .fill(DesignTokens.surface)
+
+                if let image {
+                    if prefersContainedDisplay {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: size.width, height: size.height)
+                            .blur(radius: 26)
+                            .opacity(0.45)
+                            .scaleEffect(1.12)
+                            .clipped()
+
+                        Color.black.opacity(0.24)
+
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: size.width, height: size.height)
+                    } else {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: size.width, height: size.height)
+                            .clipped()
+                    }
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                    .stroke(DesignTokens.glassBorder.opacity(0.9), lineWidth: 0.9)
+            )
+            .shadow(color: Color.black.opacity(0.48), radius: 26, x: 0, y: 16)
         }
     }
 }

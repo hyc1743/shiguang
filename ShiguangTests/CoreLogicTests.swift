@@ -431,4 +431,56 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(CardStackView.backCardIndices(currentIndex: 20, count: 15), [])
         XCTAssertEqual(CardStackView.backCardIndices(currentIndex: -2, count: 5), [0])
     }
+
+    // MARK: - Extreme Input & Persistence Regressions
+
+    func testFormattersExtremeValuesDoNotTrap() {
+        XCTAssertEqual(Formatters.formatShutterSpeed(1e-300), "< 1/1000000 s")
+        XCTAssertEqual(Formatters.formatShutterSpeed(0), "--")
+        XCTAssertEqual(Formatters.formatShutterSpeed(.nan), "--")
+        XCTAssertEqual(Formatters.formatShutterSpeed(.infinity), "--")
+
+        let hugeDuration = Formatters.formatDuration(1e20)
+        XCTAssertFalse(hugeDuration.isEmpty)
+        XCTAssertEqual(Formatters.formatDuration(.infinity), "0:00")
+        XCTAssertEqual(Formatters.formatDuration(.nan), "0:00")
+
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        XCTAssertEqual(Formatters.formatRelativeDate(Date.distantFuture, now: now), "刚刚")
+        XCTAssertFalse(Formatters.formatRelativeDate(Date.distantPast, now: now).isEmpty)
+        XCTAssertEqual(
+            Formatters.formatRelativeDate(Date(timeIntervalSince1970: -1e30), now: now),
+            "很久以前"
+        )
+    }
+
+    func testCleanupStatsSaturatingTotalsAndFiniteFractions() {
+        var huge = CleanupStats()
+        huge.photo = CategoryStats(viewedCount: Int.max, deletedCount: Int.max, freedBytes: Int64.max)
+        huge.screenshot = CategoryStats(viewedCount: 5, deletedCount: 5, freedBytes: 1_000)
+        huge.video = CategoryStats(viewedCount: -10, deletedCount: -3, freedBytes: -500)
+
+        XCTAssertEqual(huge.totalFreedBytes, Int64.max)
+        XCTAssertEqual(huge.totalDeletedCount, Int.max)
+        XCTAssertEqual(huge.totalViewedCount, Int.max)
+
+        for bucket in StatBucket.allCases {
+            let f = huge.fraction(of: bucket)
+            XCTAssertTrue(f.isFinite)
+            XCTAssertGreaterThanOrEqual(f, 0.0)
+            XCTAssertLessThanOrEqual(f, 1.0)
+        }
+        XCTAssertEqual(huge.fraction(of: .video), 0.0)
+    }
+
+    @MainActor
+    func testSeenHistoryStoreFlushPendingPersistence() {
+        let store = SeenHistoryStore(defaults: testDefaults)
+        store.markSeen("id-1")
+        store.markSeen(["id-2", "id-3"])
+        store.flushPendingPersistence()
+
+        let reloaded = SeenHistoryStore(defaults: testDefaults)
+        XCTAssertEqual(reloaded.seenIDs, Set(["id-1", "id-2", "id-3"]))
+    }
 }

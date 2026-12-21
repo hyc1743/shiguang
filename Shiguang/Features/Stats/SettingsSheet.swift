@@ -131,6 +131,8 @@ struct SettingsSheet: View {
                     Text("\(option.rawValue)")
                         .font(.system(size: 13.5, weight: isSelected ? .bold : .medium))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundColor(isSelected ? .white : DesignTokens.textSecondary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 34)

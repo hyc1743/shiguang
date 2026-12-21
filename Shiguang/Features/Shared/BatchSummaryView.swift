@@ -17,6 +17,7 @@ struct BatchSummaryView: View {
     @State private var statusMessage: String? = nil
     @State private var statusIsError: Bool = false
     @State private var showClearAlert: Bool = false
+    @State private var sizeEstimationTask: Task<Void, Never>? = nil
 
     private let columns = [
         GridItem(.flexible(), spacing: 6),
@@ -63,7 +64,8 @@ struct BatchSummaryView: View {
                                 ForEach(items) { item in
                                     TrashThumbnailCell(
                                         item: item,
-                                        photoService: photoService
+                                        photoService: photoService,
+                                        isDisabled: isDeleting
                                     ) {
                                         rescue(item: item)
                                     }
@@ -81,8 +83,19 @@ struct BatchSummaryView: View {
                 stickyActionBar
             }
         }
+        .interactiveDismissDisabled(isDeleting)
         .task {
-            await loadPendingItems()
+            await loadPendingItems(showSpinner: true)
+        }
+        .onChange(of: photoService.libraryRevision) { _ in
+            guard !isDeleting else { return }
+            Task {
+                await loadPendingItems(showSpinner: false)
+            }
+        }
+        .onDisappear {
+            sizeEstimationTask?.cancel()
+            sizeEstimationTask = nil
         }
         .alert("全部保留？", isPresented: $showClearAlert) {
             Button("取消", role: .cancel) {}
@@ -105,10 +118,11 @@ struct BatchSummaryView: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(isDeleting ? Color.white.opacity(0.4) : .white)
                     .glassCircle(size: 36)
             }
             .buttonStyle(.plain)
+            .disabled(isDeleting)
             .accessibilityLabel("关闭")
 
             Spacer()
@@ -314,17 +328,21 @@ struct BatchSummaryView: View {
         return "确认删除 \(trashStore.count) 项"
     }
 
-    private func loadPendingItems() async {
-        isLoading = true
+    private func loadPendingItems(showSpinner: Bool) async {
+        if showSpinner && items.isEmpty {
+            isLoading = true
+        }
         let orderedIDs = trashStore.entries.map(\.id)
         if orderedIDs.isEmpty {
+            sizeEstimationTask?.cancel()
+            sizeEstimationTask = nil
             items = []
             isLoading = false
             return
         }
 
         let fetched = photoService.fetchMediaItems(byLocalIdentifiers: orderedIDs)
-        let fetchedMap = Dictionary(uniqueKeysWithValues: fetched.map { ($0.id, $0) })
+        let fetchedMap = Dictionary(fetched.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         // Preserve queue order and prune entries externally removed from Photos.
         var orderedItems: [MediaItem] = []
@@ -344,21 +362,59 @@ struct BatchSummaryView: View {
         items = orderedItems
         isLoading = false
 
-        // Lazily populate missing estimated file sizes so total freed space stays accurate.
-        let entryMap = Dictionary(uniqueKeysWithValues: trashStore.entries.map { ($0.id, $0) })
-        for item in orderedItems {
-            guard !Task.isCancelled else { break }
-            if let entry = entryMap[item.id], entry.estimatedBytes > 0 {
-                continue
+        // Lazily populate missing estimated file sizes concurrently (bounded) so total freed space stays accurate.
+        sizeEstimationTask?.cancel()
+        let entryMap = Dictionary(trashStore.entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let pendingToEstimate = orderedItems.filter { item in
+            guard let entry = entryMap[item.id] else { return false }
+            return entry.estimatedBytes <= 0
+        }
+        guard !pendingToEstimate.isEmpty else { return }
+
+        sizeEstimationTask = Task {
+            await estimateSizesConcurrently(for: pendingToEstimate, maxConcurrency: 6)
+        }
+    }
+
+    private func estimateSizesConcurrently(for targetItems: [MediaItem], maxConcurrency: Int) async {
+        guard !targetItems.isEmpty else { return }
+        let service = photoService
+        let limit = max(1, maxConcurrency)
+        var nextIndex = 0
+
+        await withTaskGroup(of: (String, Int64).self) { group in
+            let initialCount = min(limit, targetItems.count)
+            for _ in 0..<initialCount {
+                let item = targetItems[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    let bytes = await service.estimateFileSize(for: item.asset)
+                    return (item.id, bytes)
+                }
             }
-            let bytes = await photoService.estimateFileSize(for: item.asset)
-            if bytes > 0 {
-                trashStore.updateEstimatedBytes(for: item.id, bytes: bytes)
+
+            while let (id, bytes) = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return
+                }
+                if bytes > 0 && trashStore.contains(id) {
+                    trashStore.updateEstimatedBytes(for: id, bytes: bytes)
+                }
+                if nextIndex < targetItems.count {
+                    let item = targetItems[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let bytes = await service.estimateFileSize(for: item.asset)
+                        return (item.id, bytes)
+                    }
+                }
             }
         }
     }
 
     private func rescue(item: MediaItem) {
+        guard !isDeleting else { return }
         HapticService.selection(enabled: settingsStore.hapticsEnabled)
         statusMessage = nil
         withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
@@ -369,14 +425,48 @@ struct BatchSummaryView: View {
 
     private func confirmDelete() async {
         guard !isDeleting else { return }
-        let snapshotEntries = trashStore.entries
-        let ids = snapshotEntries.map(\.id)
-        guard !ids.isEmpty else { return }
+        sizeEstimationTask?.cancel()
+        sizeEstimationTask = nil
+
+        let initialEntries = trashStore.entries
+        let initialIDs = initialEntries.map(\.id)
+        guard !initialIDs.isEmpty else { return }
 
         statusMessage = nil
         statusIsError = false
         isDeleting = true
         defer { isDeleting = false }
+
+        // Prune IDs already deleted externally (in .authorized mode) so poisoned entries never stall deletion.
+        let fetchedExisting = photoService.fetchMediaItems(byLocalIdentifiers: initialIDs)
+        let existingMap = Dictionary(fetchedExisting.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if photoService.authorizationState == .authorized {
+            let missingIDs = initialIDs.filter { existingMap[$0] == nil }
+            if !missingIDs.isEmpty {
+                trashStore.removeAll(ids: missingIDs)
+                let missingSet = Set(missingIDs)
+                items.removeAll { missingSet.contains($0.id) }
+            }
+        }
+
+        let currentEntries = trashStore.entries
+        let ids = currentEntries.map(\.id)
+        guard !ids.isEmpty else {
+            items = []
+            return
+        }
+
+        // Ensure missing file sizes are estimated concurrently before moving assets to Recently Deleted
+        // so StatsStore never permanently logs 0 B freed on rapid confirmation.
+        let unestimatedItems = currentEntries.compactMap { entry -> MediaItem? in
+            guard entry.estimatedBytes <= 0 else { return nil }
+            return existingMap[entry.id]
+        }
+        if !unestimatedItems.isEmpty {
+            await estimateSizesConcurrently(for: unestimatedItems, maxConcurrency: 6)
+        }
+
+        let snapshotEntries = trashStore.entries
 
         do {
             let result = try await photoService.deleteAssets(localIdentifiers: ids)
@@ -419,6 +509,7 @@ struct BatchSummaryView: View {
 private struct TrashThumbnailCell: View {
     let item: MediaItem
     let photoService: PhotoLibraryService
+    let isDisabled: Bool
     let onRescue: () -> Void
 
     @State private var thumbnail: UIImage? = nil
@@ -497,6 +588,8 @@ private struct TrashThumbnailCell: View {
                 )
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.65 : 1.0)
         .accessibilityLabel("挽回此项目")
         .task(id: item.id) {
             let image = await photoService.requestImage(

@@ -11,6 +11,7 @@ struct SameDayView: View {
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var settingsStore: SettingsStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var items: [MediaItem] = []
     @State private var isLoading: Bool = true
@@ -18,7 +19,7 @@ struct SameDayView: View {
     @State private var showViewer: Bool = false
     @State private var detailItem: MediaItem? = nil
     @State private var sharePayload: SharePayload? = nil
-    @State private var isPreparingShare: Bool = false
+    @State private var preparingShareID: String? = nil
     @State private var favoriteInFlightIDs: Set<String> = []
     @State private var burstTriggerID: UUID? = nil
 
@@ -83,7 +84,7 @@ struct SameDayView: View {
             }
         }
         .task(id: photoService.libraryRevision) {
-            loadItems()
+            await loadItems()
         }
         .sheet(item: $detailItem) { item in
             PhotoDetailSheet(item: item) { _ in
@@ -165,7 +166,7 @@ struct SameDayView: View {
                 ForEach(items) { item in
                     SameDayPreviewPage(
                         item: item,
-                        isActive: viewerSelectionID == item.id && detailItem == nil && sharePayload == nil,
+                        isActive: viewerSelectionID == item.id && detailItem == nil && sharePayload == nil && scenePhase == .active,
                         photoService: photoService
                     )
                     .tag(item.id)
@@ -225,7 +226,7 @@ struct SameDayView: View {
     private func quickViewerActionBar(for item: MediaItem) -> some View {
         let isQueued = trashStore.contains(item.id)
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 4) {
             viewerActionButton(
                 icon: item.isFavorite ? "heart.fill" : "heart",
                 label: item.isFavorite ? "已收藏" : "收藏",
@@ -240,7 +241,7 @@ struct SameDayView: View {
                 icon: "square.and.arrow.up",
                 label: "分享",
                 tint: .white,
-                isLoading: isPreparingShare
+                isLoading: preparingShareID == item.id
             ) {
                 Task {
                     await share(item: item)
@@ -264,10 +265,10 @@ struct SameDayView: View {
                 detailItem = item
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .glassCapsule()
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 14)
         .padding(.bottom, 18)
     }
 
@@ -293,19 +294,33 @@ struct SameDayView: View {
                 Text(label)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(DesignTokens.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
-            .frame(minWidth: 58)
+            .frame(minWidth: 44, maxWidth: .infinity)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isLoading)
     }
 
-    private func loadItems() {
+    private func loadItems() async {
         let fetched = photoService.fetchAssetsOnSameDay(as: date)
-        items = fetched.sorted {
-            ($0.creationDate ?? .distantPast) < ($1.creationDate ?? .distantPast)
+        let sorted: [MediaItem]
+        if fetched.count > 80 {
+            let keyed = fetched.map { ($0.id, $0.creationDate ?? .distantPast) }
+            let orderedIDs = await Task.detached(priority: .userInitiated) {
+                keyed.sorted { $0.1 < $1.1 }.map(\.0)
+            }.value
+            guard !Task.isCancelled else { return }
+            let lookup = Dictionary(fetched.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            sorted = orderedIDs.compactMap { lookup[$0] }
+        } else {
+            sorted = fetched.sorted {
+                ($0.creationDate ?? .distantPast) < ($1.creationDate ?? .distantPast)
+            }
         }
+        items = sorted
         isLoading = false
 
         if let currentID = viewerSelectionID, !items.contains(where: { $0.id == currentID }) {
@@ -338,11 +353,16 @@ struct SameDayView: View {
     }
 
     private func share(item: MediaItem) async {
-        guard !isPreparingShare else { return }
-        isPreparingShare = true
-        defer { isPreparingShare = false }
+        guard preparingShareID == nil else { return }
+        preparingShareID = item.id
+        defer {
+            if preparingShareID == item.id {
+                preparingShareID = nil
+            }
+        }
 
         let shareItems = await photoService.requestShareItems(for: item.asset)
+        guard showViewer, scenePhase == .active, viewerSelectionID == item.id else { return }
         if !shareItems.isEmpty {
             sharePayload = SharePayload(items: shareItems)
         } else {
@@ -360,7 +380,7 @@ struct SameDayView: View {
             if item.estimatedBytes <= 0 {
                 Task {
                     let bytes = await photoService.estimateFileSize(for: item.asset)
-                    if bytes > 0 {
+                    if bytes > 0 && trashStore.contains(item.id) {
                         trashStore.updateEstimatedBytes(for: item.id, bytes: bytes)
                     }
                 }
@@ -465,8 +485,12 @@ private struct SameDayPreviewPage: View {
     let photoService: PhotoLibraryService
 
     @State private var fullImage: UIImage? = nil
+    @State private var imageLoadFailed: Bool = false
     @State private var player: AVPlayer? = nil
     @State private var isLoadingVideo: Bool = false
+    @State private var videoLoadFailed: Bool = false
+    @State private var activeVideoLoadID: UUID? = nil
+    @State private var retryToken: Int = 0
 
     var body: some View {
         ZStack {
@@ -480,6 +504,8 @@ private struct SameDayPreviewPage: View {
                 Image(uiImage: fullImage)
                     .resizable()
                     .scaledToFit()
+            } else if (!item.isVideo && imageLoadFailed) || (item.isVideo && videoLoadFailed) {
+                retryPlaceholder(title: item.isVideo ? "视频加载失败" : "图片加载失败")
             } else {
                 ProgressView()
                     .tint(.white)
@@ -490,43 +516,83 @@ private struct SameDayPreviewPage: View {
                     .tint(.white)
                     .padding(14)
                     .glassCircle(size: 48)
+            } else if item.isVideo && videoLoadFailed && fullImage != nil {
+                retryPlaceholder(title: "视频加载失败")
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .glassCapsule()
             }
         }
-        .task(id: item.id) {
+        .task(id: "\(item.id)-\(retryToken)") {
+            imageLoadFailed = false
+            let target = item.isVideo
+                ? CGSize(width: 640, height: 640)
+                : CGSize(width: 1440, height: 1440)
             let img = await photoService.requestImage(
                 for: item.asset,
-                targetSize: CGSize(width: 1440, height: 1440),
+                targetSize: target,
                 contentMode: .aspectFit,
                 allowNetwork: true
             )
-            if !Task.isCancelled {
+            guard !Task.isCancelled else { return }
+            if let img = img {
                 fullImage = img
+            } else if !item.isVideo {
+                imageLoadFailed = true
             }
         }
-        .task(id: isActive) {
+        .task(id: "\(isActive)-\(retryToken)") {
             guard item.isVideo else { return }
             if isActive {
                 AudioSessionService.configureAmbient()
-                if player == nil {
-                    isLoadingVideo = true
-                    let playerItem = await photoService.requestPlayerItem(for: item.asset)
-                    isLoadingVideo = false
-                    guard !Task.isCancelled, let playerItem = playerItem else { return }
-                    let avPlayer = AVPlayer(playerItem: playerItem)
-                    player = avPlayer
-                    if isActive {
-                        avPlayer.play()
-                    }
-                } else {
-                    player?.play()
+                videoLoadFailed = false
+                let loadID = UUID()
+                activeVideoLoadID = loadID
+                isLoadingVideo = true
+
+                let playerItem = await photoService.requestPlayerItem(for: item.asset)
+                guard !Task.isCancelled, activeVideoLoadID == loadID else { return }
+                isLoadingVideo = false
+
+                guard let playerItem = playerItem else {
+                    videoLoadFailed = true
+                    return
                 }
+                let avPlayer = AVPlayer(playerItem: playerItem)
+                player = avPlayer
+                avPlayer.play()
             } else {
+                activeVideoLoadID = nil
+                isLoadingVideo = false
                 player?.pause()
+                player = nil
             }
         }
         .onDisappear {
+            activeVideoLoadID = nil
+            isLoadingVideo = false
             player?.pause()
             player = nil
         }
+    }
+
+    private func retryPlaceholder(title: String) -> some View {
+        Button {
+            retryToken += 1
+        } label: {
+            VStack(spacing: 8) {
+                Image(systemName: item.isVideo ? "video.slash" : "photo")
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundColor(DesignTokens.textSecondary)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundColor(DesignTokens.textPrimary)
+                Text("点击重试")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(DesignTokens.accentBlue)
+            }
+            .padding(14)
+        }
+        .buttonStyle(.plain)
     }
 }
