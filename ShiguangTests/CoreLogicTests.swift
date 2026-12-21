@@ -419,4 +419,16 @@ final class CoreLogicTests: XCTestCase {
         reloadedSeen.reset()
         XCTAssertEqual(reloadedSeen.count, 0)
     }
+
+    func testBackCardIndicesEndOfBatchSafety() {
+        XCTAssertEqual(CardStackView.backCardIndices(currentIndex: 0, count: 0), [])
+        XCTAssertEqual(CardStackView.backCardIndices(currentIndex: 0, count: 1), [])
+        XCTAssertEqual(CardStackView.backCardIndices(currentIndex: 0, count: 15), [2, 1])
+        XCTAssertEqual(CardStackView.backCardIndices(currentIndex: 13, count: 15), [14])
+        XCTAssertEqual(CardStackView.backCardIndices(currentIndex: 14, count: 15), [])
+        // Regression test: completing a 15-photo batch sets currentIndex == count (15).
+        XCTAssertEqual(CardStackView.backCardIndices(currentIndex: 15, count: 15), [])
+        XCTAssertEqual(CardStackView.backCardIndices(currentIndex: 20, count: 15), [])
+        XCTAssertEqual(CardStackView.backCardIndices(currentIndex: -2, count: 5), [0])
+    }
 }

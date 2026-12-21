@@ -58,19 +58,29 @@ struct CardStackView: View {
         var opacity: Double
     }
 
+    nonisolated static func backCardIndices(currentIndex: Int, count: Int, maxDepth: Int = 2) -> [Int] {
+        guard count > 0, maxDepth > 0 else { return [] }
+        let start = max(0, currentIndex + 1)
+        let end = min(count, max(0, currentIndex) + 1 + maxDepth)
+        guard start < end else { return [] }
+        return Array((start..<end).reversed())
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let stageSize = proxy.size
-            let topItem = currentIndex < items.count ? items[currentIndex] : nil
-            let backCardEntries: [BackCardEntry] = Array(
-                ((currentIndex + 1)..<min(items.count, currentIndex + 3)).reversed()
+            let topItem = items.indices.contains(currentIndex) ? items[currentIndex] : nil
+            let backCardEntries: [BackCardEntry] = Self.backCardIndices(
+                currentIndex: currentIndex,
+                count: items.count,
+                maxDepth: 2
             ).map { BackCardEntry(index: $0, item: items[$0]) }
-            let canGoBack = currentIndex > 0
+            let canGoBack = currentIndex > 0 && items.indices.contains(currentIndex - 1)
             let feedback = computeDragFeedback()
 
             ZStack {
                 // Previous card peeks from left when dragging right.
-                if canGoBack && dragOffset.width > 6 {
+                if canGoBack && dragOffset.width > 6, items.indices.contains(currentIndex - 1) {
                     let prevItem = items[currentIndex - 1]
                     let peekProgress = min(1, dragOffset.width / 150)
                     PhotoCardView(
