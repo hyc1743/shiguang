@@ -39,6 +39,7 @@ struct CardStackView: View {
     let onOpenDetail: (MediaItem) -> Void
     let onEnterImmersion: (MediaItem) -> Void
     let onLivePhotoUnavailable: (Bool) -> Void
+    var onFlightLiveUnavailable: () -> Void = {}
 
     @State private var dragOffset: CGSize = .zero
     @State private var lockedAxis: Axis? = nil
@@ -233,7 +234,8 @@ struct CardStackView: View {
                         onDoubleTapImage: {
                             onToggleFavorite(topItem)
                         },
-                        onLivePhotoUnavailable: onLivePhotoUnavailable
+                        onLivePhotoUnavailable: onLivePhotoUnavailable,
+                        onFlightLiveUnavailable: onFlightLiveUnavailable
                     )
                     .id(topItem.id)
                     .scaleEffect(topScale * (0.86 + 0.14 * fanProgress))

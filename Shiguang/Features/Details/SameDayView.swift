@@ -11,6 +11,7 @@ struct SameDayView: View {
     @EnvironmentObject private var statsStore: StatsStore
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var flightPackService: FlightPackService
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 
@@ -193,6 +194,7 @@ struct SameDayView: View {
             .environmentObject(statsStore)
             .environmentObject(trashStore)
             .environmentObject(settingsStore)
+            .environmentObject(flightPackService)
         }
         .sheet(item: $sharePayload) { payload in
             ShareSheet(items: payload.items)
@@ -421,8 +423,9 @@ struct SameDayView: View {
                     SameDayPreviewPage(
                         item: item,
                         isActive: viewerSelectionID == item.id && detailItem == nil && sharePayload == nil && scenePhase == .active,
-                        allowNetwork: !settingsStore.featureFlags.dataSaverMode,
-                        photoService: photoService
+                        allowNetwork: !settingsStore.featureFlags.dataSaverMode && !flightPackService.isFlightModeActive,
+                        photoService: photoService,
+                        flightPackService: flightPackService
                     )
                     .tag(item.id)
                 }
@@ -897,6 +900,7 @@ private struct SameDayPreviewPage: View {
     let isActive: Bool
     let allowNetwork: Bool
     let photoService: PhotoLibraryService
+    let flightPackService: FlightPackService
 
     @State private var fullImage: UIImage? = nil
     @State private var imageLoadFailed: Bool = false
@@ -939,6 +943,11 @@ private struct SameDayPreviewPage: View {
         }
         .task(id: "\(item.id)-\(retryToken)") {
             imageLoadFailed = false
+            if let localImage = await flightPackService.loadLocalImage(for: item.id) {
+                guard !Task.isCancelled else { return }
+                fullImage = localImage
+                return
+            }
             let target = item.isVideo
                 ? CGSize(width: 640, height: 640)
                 : CGSize(width: 1440, height: 1440)
@@ -960,6 +969,12 @@ private struct SameDayPreviewPage: View {
             if isActive {
                 AudioSessionService.configureAmbient()
                 videoLoadFailed = false
+                if let localURL = flightPackService.localVideoURL(for: item.id) {
+                    let avPlayer = AVPlayer(url: localURL)
+                    player = avPlayer
+                    avPlayer.play()
+                    return
+                }
                 let loadID = UUID()
                 activeVideoLoadID = loadID
                 isLoadingVideo = true

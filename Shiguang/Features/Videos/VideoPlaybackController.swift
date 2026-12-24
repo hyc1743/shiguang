@@ -26,6 +26,7 @@ final class VideoPlaybackController: ObservableObject {
 
     private var generation: UInt64 = 0
     private var prefetchGeneration: UInt64 = 0
+    private var activeLocalURL: URL? = nil
     private var prefetchedAssetID: String?
     private var prefetchedPlayerItem: AVPlayerItem?
     private var prefetchedAllowNetwork: Bool = true
@@ -90,14 +91,15 @@ final class VideoPlaybackController: ObservableObject {
         pendingSeekTime = nil
     }
 
-    /// Loads and plays the given video item, cancelling and releasing any previous player immediately.
+    /// Loads and plays the given video item (using `localURL` directly when provided for zero-network offline playback).
     func loadAndPlay(
         item: MediaItem,
         using photoService: PhotoLibraryService,
+        localURL: URL? = nil,
         allowNetwork: Bool = true,
         forceReload: Bool = false
     ) {
-        if !forceReload, activeAssetID == item.id, player != nil, !loadFailed {
+        if !forceReload, activeAssetID == item.id, activeLocalURL == localURL, player != nil, !loadFailed {
             if canAutoPlay && !isPausedByUser && !isScrubbing {
                 resumeIfAppropriate()
             }
@@ -111,6 +113,7 @@ final class VideoPlaybackController: ObservableObject {
         teardownActivePlayer()
 
         activeAssetID = item.id
+        activeLocalURL = localURL
         activeDisplayAspectRatio = nil
         isLoading = true
         isBuffering = false
@@ -130,6 +133,22 @@ final class VideoPlaybackController: ObservableObject {
 
         AudioSessionService.configureAmbient()
 
+        // Fast offline path for Flight Mode local MP4/MOV files (zero PhotoKit/network call).
+        if let localURL {
+            guard FileManager.default.fileExists(atPath: localURL.path) else {
+                isLoading = false
+                isBuffering = false
+                isReadyToPlay = false
+                loadFailed = true
+                loadedWithoutNetwork = false
+                return
+            }
+            loadedWithoutNetwork = false
+            let localItem = AVPlayerItem(url: localURL)
+            installPlayer(with: localItem, expectedGeneration: currentGeneration, fallbackDuration: item.duration)
+            return
+        }
+
         // Consume prefetched AVPlayerItem if it matches this asset (never attach one item to two players).
         if !forceReload,
            prefetchedAssetID == item.id,
@@ -137,6 +156,7 @@ final class VideoPlaybackController: ObservableObject {
            (prefetchedAllowNetwork == allowNetwork || !allowNetwork) {
             prefetchedAssetID = nil
             prefetchedPlayerItem = nil
+            loadedWithoutNetwork = false
             installPlayer(with: cachedItem, expectedGeneration: currentGeneration, fallbackDuration: item.duration)
             return
         }
@@ -169,13 +189,14 @@ final class VideoPlaybackController: ObservableObject {
     func prefetchNext(
         item: MediaItem?,
         using photoService: PhotoLibraryService,
+        localURL: URL? = nil,
         allowNetwork: Bool = true
     ) {
         prefetchGeneration &+= 1
         let currentPrefetchGen = prefetchGeneration
         cleanup.cancelPrefetchTask()
 
-        guard let item else {
+        guard let item, localURL == nil else {
             prefetchedAssetID = nil
             prefetchedPlayerItem = nil
             return
@@ -217,6 +238,7 @@ final class VideoPlaybackController: ObservableObject {
         player?.replaceCurrentItem(with: nil)
         player = nil
         activeAssetID = nil
+        activeLocalURL = nil
         activeDisplayAspectRatio = nil
         isLoading = false
         isBuffering = false

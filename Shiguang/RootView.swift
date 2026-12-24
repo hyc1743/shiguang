@@ -14,17 +14,19 @@ struct RootView: View {
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var resumeStore: ResumeSessionStore
+    @EnvironmentObject private var flightPackService: FlightPackService
 
     @State private var selectedTab: AppTab = .photos
     @State private var isTabBarHidden: Bool = false
     @State private var showBatchSummary: Bool = false
     @State private var showBatchSizeSheet: Bool = false
     @State private var showOnThisDaySheet: Bool = false
+    @State private var showFlightModeSheet: Bool = false
     @State private var batchSummarySource: String? = nil
     @State private var pendingDeepLinkOnThisDay: Bool = false
 
     private var isSuspendedByModal: Bool {
-        showBatchSummary || showBatchSizeSheet || showOnThisDaySheet
+        showBatchSummary || showBatchSizeSheet || showOnThisDaySheet || showFlightModeSheet
     }
 
     var body: some View {
@@ -66,7 +68,7 @@ struct RootView: View {
             } else if phase == .background || phase == .inactive {
                 seenStore.flushPendingPersistence()
                 resumeStore.flushPendingPersistence()
-                if photoService.authorizationState.canReadAssets {
+                if photoService.authorizationState.canReadAssets && !flightPackService.isFlightModeActive {
                     let enabled = settingsStore.featureFlags.onThisDayWidgetEnabled
                     Task {
                         await WidgetBridgeService.updateSnapshot(using: photoService, enabled: enabled)
@@ -89,7 +91,7 @@ struct RootView: View {
             }
         }
         .onChange(of: settingsStore.featureFlags.onThisDayWidgetEnabled) { enabled in
-            guard photoService.authorizationState.canReadAssets else { return }
+            guard photoService.authorizationState.canReadAssets && !flightPackService.isFlightModeActive else { return }
             Task {
                 await WidgetBridgeService.updateSnapshot(using: photoService, enabled: enabled)
             }
@@ -108,6 +110,7 @@ struct RootView: View {
             .environmentObject(statsStore)
             .environmentObject(trashStore)
             .environmentObject(settingsStore)
+            .environmentObject(flightPackService)
         }
         .sheet(isPresented: $showBatchSizeSheet) {
             BatchSizeSheet()
@@ -121,6 +124,22 @@ struct RootView: View {
                 .environmentObject(statsStore)
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
+                .environmentObject(flightPackService)
+        }
+        .sheet(isPresented: $showFlightModeSheet) {
+            FlightModeView(onOpenTrashSummary: {
+                showFlightModeSheet = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    batchSummarySource = "飞行待删确认"
+                    showBatchSummary = true
+                }
+            })
+            .environmentObject(photoService)
+            .environmentObject(settingsStore)
+            .environmentObject(seenStore)
+            .environmentObject(trashStore)
+            .environmentObject(statsStore)
+            .environmentObject(flightPackService)
         }
     }
 
@@ -149,6 +168,9 @@ struct RootView: View {
                     onOpenTrashSummary: { label in
                         batchSummarySource = label
                         showBatchSummary = true
+                    },
+                    onOpenFlightMode: {
+                        showFlightModeSheet = true
                     }
                 )
                 .opacity(selectedTab == .photos ? 1 : 0)
@@ -163,6 +185,9 @@ struct RootView: View {
                     onOpenTrashSummary: { label in
                         batchSummarySource = label
                         showBatchSummary = true
+                    },
+                    onOpenFlightMode: {
+                        showFlightModeSheet = true
                     }
                 )
                 .opacity(selectedTab == .videos ? 1 : 0)
@@ -182,6 +207,13 @@ struct RootView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            if flightPackService.showLandingPrompt && !isTabBarHidden {
+                landingBanner
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 84)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             if !isTabBarHidden {
                 FloatingTabBar(
                     selectedTab: $selectedTab,
@@ -191,5 +223,82 @@ struct RootView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+    }
+
+    private var landingBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "airplane.arrival")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(DesignTokens.accentBlue)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("已恢复联网")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(DesignTokens.textPrimary)
+                Text(
+                    trashStore.count > 0
+                        ? "待删 \(trashStore.count) 项 · 离线包 \(Formatters.formatBytes(flightPackService.totalCachedBytes))"
+                        : "离线包占用 \(Formatters.formatBytes(flightPackService.totalCachedBytes))"
+                )
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(DesignTokens.textSecondary)
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if trashStore.count > 0 {
+                Button {
+                    flightPackService.dismissLandingPrompt()
+                    batchSummarySource = "飞行待删确认"
+                    showBatchSummary = true
+                } label: {
+                    Text("确认待删")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(DesignTokens.destructiveRed))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                flightPackService.dismissLandingPrompt()
+                showFlightModeSheet = true
+            } label: {
+                Text("管理")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(DesignTokens.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.white.opacity(0.14)))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    flightPackService.dismissLandingPrompt()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(DesignTokens.textTertiary)
+                    .padding(4)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(DesignTokens.surfaceElevated.opacity(0.96))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(DesignTokens.glassBorder, lineWidth: 0.9)
+                )
+        )
+        .shadow(color: .black.opacity(0.38), radius: 14, x: 0, y: 6)
     }
 }

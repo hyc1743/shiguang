@@ -8,11 +8,16 @@
 
 前往 GitHub [Releases](../../releases) 下载对应 `.ipa` 安装包：
 
-- **`Shiguang-v2.0.0.ipa`**（完整版）：包含「那年今日」桌面小组件（Widget Extension），推荐 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore 使用。
-- **`Shiguang-v2.0.0-NoWidget.ipa`**（精简版）：单 Bundle ID（移除 Widget Extension），适合仅剩 1 个免费 App ID 或不支持扩展签名的工具。
+- **`Shiguang-v2.1.0.ipa`**（完整版）：包含「那年今日」桌面小组件（Widget Extension），推荐 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore 使用。
+- **`Shiguang-v2.1.0-NoWidget.ipa`**（精简版）：单 Bundle ID（移除 Widget Extension），适合仅剩 1 个免费 App ID 或不支持扩展签名的工具。
 - 系统要求：**iOS 16.0 及以上**（`arm64`）。
 
 ## 核心功能（全部模块可自由开关）
+
+### 0. 飞行模式（离线飞行包）
+- 起飞前在 Wi-Fi 下按空间预算（`500 MB / 1 GB / 2 GB`）预离线照片（`100 / 200 / 300 / 500 张`，`流畅 1280px` / `高清 2048px`）与可选视频（`10 / 20 / 30 条`，`720p 压缩` / `原片 ≤100 MB`）、可选实况动态 `.mov`。
+- 支持 **随机未回顾 / 指定月份 / 指定相册** 打包范围、蜂窝网络提醒、防锁屏下载、磁盘 2 GB 安全余量校验与断点续下；离线缓存存放于 `Application Support/Shiguang/FlightPack/`（标记 `isExcludedFromBackup = true`，绝不污染系统相册）。
+- 预缓存 EXIF、原始文件大小、主色与地理编码地点；飞行中强制零网络秒开，详情页自动切换为离线位置卡（不显示空白地图）；恢复联网后温和提示集中确认待删与一键释放离线缓存。
 
 ### 1. 照片盲盒 & 范围筛选
 - 自适应图片主色的氛围背景、3 层卡片堆叠与弹簧手势（上滑标记删除 / 左滑跳过 / 右滑返回 / 下滑详情 / 双击收藏 / 单击沉浸缩放 / 长按播放 Live Photo）。

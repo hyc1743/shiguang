@@ -721,4 +721,226 @@ final class CoreLogicTests: XCTestCase {
         // excludedAlbumIDs stays intact across resetDefaults per contract
         XCTAssertEqual(reloadedSettings.excludedAlbumIDs, Set(["ex-1", "ex-2"]))
     }
+
+    // MARK: - v2.1.0 Flight Mode Tests
+
+    func testFeatureFlagsFlightModeBackwardCompatibility() throws {
+        let legacyJSON = Data(#"{"dataSaverMode": true}"#.utf8)
+        let legacyFlags = try JSONDecoder().decode(FeatureFlags.self, from: legacyJSON)
+        XCTAssertTrue(legacyFlags.flightModeEnabled)
+        XCTAssertTrue(legacyFlags.dataSaverMode)
+        XCTAssertEqual(legacyFlags.enabledToolsCount, 4)
+
+        let disabledJSON = Data(#"{"flightModeEnabled": false}"#.utf8)
+        let disabledFlags = try JSONDecoder().decode(FeatureFlags.self, from: disabledJSON)
+        XCTAssertFalse(disabledFlags.flightModeEnabled)
+    }
+
+    func testFlightPackConfigManifestAndEntryCodable() throws {
+        let config = FlightPackConfig(
+            scope: .month(year: 2026, month: 8),
+            prioritizeUnseen: false,
+            photoCount: 300,
+            photoQuality: .hd,
+            includeVideos: true,
+            videoCount: 20,
+            videoQuality: .originalUnder100MB,
+            includeLiveVideos: true,
+            storageBudget: .gb2
+        )
+
+        let photoEntry = FlightPackEntry(
+            id: "p1",
+            categoryRaw: MediaCategory.photos.rawValue,
+            isVideo: false,
+            isLivePhoto: true,
+            creationDate: Date(timeIntervalSince1970: 1_750_000_000),
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            duration: 0,
+            isFavorite: true,
+            originalBytes: 3_200_000,
+            cachedBytes: 650_000,
+            photoFileName: "img_p1.jpg",
+            videoFileName: nil,
+            liveVideoFileName: "live_p1.mov",
+            metadata: FlightPackMetadataDTO(
+                localIdentifier: "p1",
+                creationDate: Date(timeIntervalSince1970: 1_750_000_000),
+                relativeDateText: "1 天前",
+                fullDateText: "2026年12月23日 星期三 10:00",
+                deviceModel: "Apple iPhone 16 Pro",
+                aperture: "f1.8",
+                shutterSpeed: "1/500 s",
+                iso: "ISO 50",
+                focalLength: "24 mm",
+                fileName: "IMG_1001.HEIC",
+                resolutionText: "4032 × 3024",
+                fileSizeBytes: 3_200_000,
+                fileSizeText: "3.2 MB",
+                duration: nil,
+                latitude: 31.2304,
+                longitude: 121.4737,
+                altitudeMeters: 15.5,
+                isVideo: false
+            ),
+            resolvedLocation: FlightPackLocationDTO(
+                from: ResolvedLocation(shortText: "上海市黄浦区", landmarkText: "外滩", regionText: "上海市黄浦区")
+            ),
+            dominantColors: [FlightPackRGB(red: 0.1, green: 0.2, blue: 0.3)],
+            cachedAt: Date(timeIntervalSince1970: 1_750_000_050)
+        )
+
+        let videoEntry = FlightPackEntry(
+            id: "v1",
+            categoryRaw: MediaCategory.videos.rawValue,
+            isVideo: true,
+            isLivePhoto: false,
+            creationDate: Date(timeIntervalSince1970: 1_750_000_010),
+            pixelWidth: 1080,
+            pixelHeight: 1920,
+            duration: 45,
+            isFavorite: false,
+            originalBytes: 42_000_000,
+            cachedBytes: 18_500_000,
+            photoFileName: "img_v1.jpg",
+            videoFileName: "vid_v1.mp4",
+            liveVideoFileName: nil,
+            metadata: nil,
+            resolvedLocation: nil,
+            dominantColors: nil,
+            cachedAt: Date(timeIntervalSince1970: 1_750_000_060)
+        )
+
+        let manifest = FlightPackManifest(
+            config: config,
+            entries: [photoEntry, videoEntry],
+            plannedPhotoIDs: ["p1", "p2"],
+            plannedVideoIDs: ["v1"],
+            isComplete: false,
+            updatedAt: Date(timeIntervalSince1970: 1_750_000_070)
+        )
+
+        let data = try JSONEncoder().encode(manifest)
+        let decoded = try JSONDecoder().decode(FlightPackManifest.self, from: data)
+        XCTAssertEqual(decoded, manifest)
+        XCTAssertEqual(decoded.photoEntries.map(\.id), ["p1"])
+        XCTAssertEqual(decoded.videoEntries.map(\.id), ["v1"])
+        XCTAssertEqual(decoded.totalCachedBytes, 19_150_000)
+
+        let backConfig = try JSONDecoder().decode(FlightPackConfig.self, from: Data("{}".utf8))
+        XCTAssertEqual(backConfig, FlightPackConfig())
+    }
+
+    func testFlightPackMetadataDTOSanitizesInvalidCoordinateAndAltitude() {
+        let invalidMeta = PhotoMetadata(
+            localIdentifier: "bad-gps",
+            creationDate: nil,
+            relativeDateText: "未知时间",
+            fullDateText: "未知日期",
+            deviceModel: nil,
+            aperture: nil,
+            shutterSpeed: nil,
+            iso: nil,
+            focalLength: nil,
+            fileName: nil,
+            resolutionText: "100 × 100",
+            fileSizeBytes: 500,
+            fileSizeText: "500 B",
+            duration: .infinity,
+            coordinate: CLLocationCoordinate2D(latitude: 120.0, longitude: -200.0),
+            altitudeMeters: .nan,
+            isVideo: false
+        )
+
+        let dto = FlightPackMetadataDTO(from: invalidMeta)
+        XCTAssertNil(dto.latitude)
+        XCTAssertNil(dto.longitude)
+        XCTAssertNil(dto.altitudeMeters)
+        XCTAssertNil(dto.duration)
+
+        let roundTripped = dto.toPhotoMetadata()
+        XCTAssertNil(roundTripped.coordinate)
+        XCTAssertNil(roundTripped.altitudeMeters)
+        XCTAssertNil(roundTripped.duration)
+
+        let badAltDTO = FlightPackMetadataDTO(
+            localIdentifier: "bad-alt",
+            creationDate: nil,
+            relativeDateText: "未知时间",
+            fullDateText: "未知日期",
+            deviceModel: nil,
+            aperture: nil,
+            shutterSpeed: nil,
+            iso: nil,
+            focalLength: nil,
+            fileName: nil,
+            resolutionText: "100 × 100",
+            fileSizeBytes: 500,
+            fileSizeText: "500 B",
+            duration: nil,
+            latitude: 31.2,
+            longitude: 121.4,
+            altitudeMeters: .infinity,
+            isVideo: false
+        )
+        XCTAssertNotNil(badAltDTO.toPhotoMetadata().coordinate)
+        XCTAssertNil(badAltDTO.toPhotoMetadata().altitudeMeters)
+    }
+
+    func testFlightPackServiceDiskAndBudgetHelpers() {
+        var config = FlightPackConfig()
+        config.photoCount = 200
+        config.photoQuality = .smooth
+        config.includeVideos = false
+        config.includeLiveVideos = false
+        XCTAssertEqual(FlightPackService.estimatedBytes(for: config), 60_000_000)
+
+        config.includeVideos = true
+        config.videoCount = 10
+        config.videoQuality = .compressed720p
+        XCTAssertEqual(FlightPackService.estimatedBytes(for: config), 240_000_000)
+
+        config.includeLiveVideos = true
+        XCTAssertEqual(FlightPackService.estimatedBytes(for: config), 480_000_000)
+
+        XCTAssertFalse(
+            FlightPackService.hasSufficientDiskSpace(
+                availableBytes: 1_900_000_000,
+                requiredBytes: 100_000_000,
+                budgetBytes: 500_000_000
+            )
+        )
+        XCTAssertFalse(
+            FlightPackService.hasSufficientDiskSpace(
+                availableBytes: 2_300_000_000,
+                requiredBytes: 500_000_000,
+                budgetBytes: 1_000_000_000
+            )
+        )
+        XCTAssertTrue(
+            FlightPackService.hasSufficientDiskSpace(
+                availableBytes: 3_000_000_000,
+                requiredBytes: 500_000_000,
+                budgetBytes: 1_000_000_000
+            )
+        )
+        // Required capped to budgetBytes
+        XCTAssertTrue(
+            FlightPackService.hasSufficientDiskSpace(
+                availableBytes: 2_600_000_000,
+                requiredBytes: 9_000_000_000,
+                budgetBytes: 500_000_000
+            )
+        )
+
+        XCTAssertEqual(
+            FlightPackService.remainingBudgetBytes(budgetBytes: 1_000_000_000, currentBytes: 350_000_000),
+            650_000_000
+        )
+        XCTAssertEqual(
+            FlightPackService.remainingBudgetBytes(budgetBytes: 500_000_000, currentBytes: 750_000_000),
+            0
+        )
+    }
 }

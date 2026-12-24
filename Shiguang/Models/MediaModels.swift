@@ -114,6 +114,7 @@ struct FeatureFlags: Codable, Equatable {
     var continuousReviewMode: Bool = false
     var resumeProgressEnabled: Bool = true
     var onThisDayWidgetEnabled: Bool = true
+    var flightModeEnabled: Bool = true
 
     init(
         excludeFavorites: Bool = false,
@@ -128,7 +129,8 @@ struct FeatureFlags: Codable, Equatable {
         onThisDayReminderEnabled: Bool = false,
         continuousReviewMode: Bool = false,
         resumeProgressEnabled: Bool = true,
-        onThisDayWidgetEnabled: Bool = true
+        onThisDayWidgetEnabled: Bool = true,
+        flightModeEnabled: Bool = true
     ) {
         self.excludeFavorites = excludeFavorites
         self.excludeAlbumOrganized = excludeAlbumOrganized
@@ -143,6 +145,7 @@ struct FeatureFlags: Codable, Equatable {
         self.continuousReviewMode = continuousReviewMode
         self.resumeProgressEnabled = resumeProgressEnabled
         self.onThisDayWidgetEnabled = onThisDayWidgetEnabled
+        self.flightModeEnabled = flightModeEnabled
     }
 
     enum CodingKeys: String, CodingKey {
@@ -159,6 +162,7 @@ struct FeatureFlags: Codable, Equatable {
         case continuousReviewMode
         case resumeProgressEnabled
         case onThisDayWidgetEnabled
+        case flightModeEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -176,6 +180,7 @@ struct FeatureFlags: Codable, Equatable {
         self.continuousReviewMode = try container.decodeIfPresent(Bool.self, forKey: .continuousReviewMode) ?? false
         self.resumeProgressEnabled = try container.decodeIfPresent(Bool.self, forKey: .resumeProgressEnabled) ?? true
         self.onThisDayWidgetEnabled = try container.decodeIfPresent(Bool.self, forKey: .onThisDayWidgetEnabled) ?? true
+        self.flightModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .flightModeEnabled) ?? true
     }
 
     var enabledToolsCount: Int {
@@ -453,6 +458,408 @@ struct WidgetSnapshotPayload: Codable, Equatable {
     let locationText: String?
     let isOnThisDay: Bool
     let updatedAt: Date
+}
+
+// MARK: - v2.1.0 Flight Mode Models
+
+enum NetworkConnectionState: Equatable {
+    case wifi
+    case cellular
+    case offline
+    case unknown
+
+    var displayName: String {
+        switch self {
+        case .wifi:
+            return "Wi-Fi"
+        case .cellular:
+            return "蜂窝网络"
+        case .offline:
+            return "无网络"
+        case .unknown:
+            return "检测中"
+        }
+    }
+}
+
+enum FlightPhotoQuality: String, CaseIterable, Identifiable, Codable {
+    case smooth
+    case hd
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .smooth:
+            return "流畅 (1280px)"
+        case .hd:
+            return "高清 (2048px)"
+        }
+    }
+
+    var maxLongEdge: CGFloat {
+        switch self {
+        case .smooth:
+            return 1_280
+        case .hd:
+            return 2_048
+        }
+    }
+
+    var jpegQuality: CGFloat {
+        switch self {
+        case .smooth:
+            return 0.78
+        case .hd:
+            return 0.86
+        }
+    }
+
+    var estimatedBytesPerPhoto: Int64 {
+        switch self {
+        case .smooth:
+            return 300_000
+        case .hd:
+            return 700_000
+        }
+    }
+}
+
+enum FlightVideoQuality: String, CaseIterable, Identifiable, Codable {
+    case compressed720p
+    case originalUnder100MB
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .compressed720p:
+            return "720p 压缩"
+        case .originalUnder100MB:
+            return "原片 ≤100 MB"
+        }
+    }
+
+    var estimatedBytesPerVideo: Int64 {
+        switch self {
+        case .compressed720p:
+            return 18_000_000
+        case .originalUnder100MB:
+            return 35_000_000
+        }
+    }
+
+    var maxOriginalBytes: Int64 {
+        switch self {
+        case .compressed720p:
+            return 250_000_000
+        case .originalUnder100MB:
+            return 100_000_000
+        }
+    }
+}
+
+enum FlightStorageBudget: Int64, CaseIterable, Identifiable, Codable {
+    case mb500 = 500_000_000
+    case gb1 = 1_000_000_000
+    case gb2 = 2_000_000_000
+
+    var id: Int64 { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .mb500:
+            return "500 MB"
+        case .gb1:
+            return "1 GB"
+        case .gb2:
+            return "2 GB"
+        }
+    }
+}
+
+struct FlightPackConfig: Codable, Equatable {
+    var scope: ReviewScope = .all
+    var prioritizeUnseen: Bool = true
+    var photoCount: Int = 200
+    var photoQuality: FlightPhotoQuality = .smooth
+    var includeVideos: Bool = false
+    var videoCount: Int = 10
+    var videoQuality: FlightVideoQuality = .compressed720p
+    var includeLiveVideos: Bool = false
+    var storageBudget: FlightStorageBudget = .gb1
+
+    init(
+        scope: ReviewScope = .all,
+        prioritizeUnseen: Bool = true,
+        photoCount: Int = 200,
+        photoQuality: FlightPhotoQuality = .smooth,
+        includeVideos: Bool = false,
+        videoCount: Int = 10,
+        videoQuality: FlightVideoQuality = .compressed720p,
+        includeLiveVideos: Bool = false,
+        storageBudget: FlightStorageBudget = .gb1
+    ) {
+        self.scope = scope
+        self.prioritizeUnseen = prioritizeUnseen
+        self.photoCount = photoCount
+        self.photoQuality = photoQuality
+        self.includeVideos = includeVideos
+        self.videoCount = videoCount
+        self.videoQuality = videoQuality
+        self.includeLiveVideos = includeLiveVideos
+        self.storageBudget = storageBudget
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case prioritizeUnseen
+        case photoCount
+        case photoQuality
+        case includeVideos
+        case videoCount
+        case videoQuality
+        case includeLiveVideos
+        case storageBudget
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.scope = try container.decodeIfPresent(ReviewScope.self, forKey: .scope) ?? .all
+        self.prioritizeUnseen = try container.decodeIfPresent(Bool.self, forKey: .prioritizeUnseen) ?? true
+        let decodedPhotos = try container.decodeIfPresent(Int.self, forKey: .photoCount) ?? 200
+        self.photoCount = max(0, decodedPhotos)
+        self.photoQuality = try container.decodeIfPresent(FlightPhotoQuality.self, forKey: .photoQuality) ?? .smooth
+        self.includeVideos = try container.decodeIfPresent(Bool.self, forKey: .includeVideos) ?? false
+        let decodedVideos = try container.decodeIfPresent(Int.self, forKey: .videoCount) ?? 10
+        self.videoCount = max(0, decodedVideos)
+        self.videoQuality = try container.decodeIfPresent(FlightVideoQuality.self, forKey: .videoQuality) ?? .compressed720p
+        self.includeLiveVideos = try container.decodeIfPresent(Bool.self, forKey: .includeLiveVideos) ?? false
+        self.storageBudget = try container.decodeIfPresent(FlightStorageBudget.self, forKey: .storageBudget) ?? .gb1
+    }
+}
+
+struct FlightPackMetadataDTO: Codable, Equatable {
+    let localIdentifier: String
+    let creationDate: Date?
+    let relativeDateText: String
+    let fullDateText: String
+    let deviceModel: String?
+    let aperture: String?
+    let shutterSpeed: String?
+    let iso: String?
+    let focalLength: String?
+    let fileName: String?
+    let resolutionText: String
+    let fileSizeBytes: Int64
+    let fileSizeText: String
+    let duration: TimeInterval?
+    let latitude: Double?
+    let longitude: Double?
+    let altitudeMeters: Double?
+    let isVideo: Bool
+
+    init(
+        localIdentifier: String,
+        creationDate: Date?,
+        relativeDateText: String,
+        fullDateText: String,
+        deviceModel: String?,
+        aperture: String?,
+        shutterSpeed: String?,
+        iso: String?,
+        focalLength: String?,
+        fileName: String?,
+        resolutionText: String,
+        fileSizeBytes: Int64,
+        fileSizeText: String,
+        duration: TimeInterval?,
+        latitude: Double?,
+        longitude: Double?,
+        altitudeMeters: Double?,
+        isVideo: Bool
+    ) {
+        self.localIdentifier = localIdentifier
+        self.creationDate = creationDate
+        self.relativeDateText = relativeDateText
+        self.fullDateText = fullDateText
+        self.deviceModel = deviceModel
+        self.aperture = aperture
+        self.shutterSpeed = shutterSpeed
+        self.iso = iso
+        self.focalLength = focalLength
+        self.fileName = fileName
+        self.resolutionText = resolutionText
+        self.fileSizeBytes = max(0, fileSizeBytes)
+        self.fileSizeText = fileSizeText
+        self.duration = duration.flatMap { $0.isFinite ? $0 : nil }
+
+        if let latitude, let longitude,
+           latitude.isFinite, longitude.isFinite,
+           CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: latitude, longitude: longitude)) {
+            self.latitude = latitude
+            self.longitude = longitude
+        } else {
+            self.latitude = nil
+            self.longitude = nil
+        }
+
+        if let altitudeMeters, altitudeMeters.isFinite, self.latitude != nil {
+            self.altitudeMeters = altitudeMeters
+        } else {
+            self.altitudeMeters = nil
+        }
+        self.isVideo = isVideo
+    }
+
+    init(from metadata: PhotoMetadata) {
+        self.init(
+            localIdentifier: metadata.localIdentifier,
+            creationDate: metadata.creationDate,
+            relativeDateText: metadata.relativeDateText,
+            fullDateText: metadata.fullDateText,
+            deviceModel: metadata.deviceModel,
+            aperture: metadata.aperture,
+            shutterSpeed: metadata.shutterSpeed,
+            iso: metadata.iso,
+            focalLength: metadata.focalLength,
+            fileName: metadata.fileName,
+            resolutionText: metadata.resolutionText,
+            fileSizeBytes: metadata.fileSizeBytes,
+            fileSizeText: metadata.fileSizeText,
+            duration: metadata.duration,
+            latitude: metadata.coordinate?.latitude,
+            longitude: metadata.coordinate?.longitude,
+            altitudeMeters: metadata.altitudeMeters,
+            isVideo: metadata.isVideo
+        )
+    }
+
+    func toPhotoMetadata() -> PhotoMetadata {
+        let validCoord: CLLocationCoordinate2D?
+        if let latitude, let longitude,
+           latitude.isFinite, longitude.isFinite {
+            let candidate = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+            validCoord = CLLocationCoordinate2DIsValid(candidate) ? candidate : nil
+        } else {
+            validCoord = nil
+        }
+
+        let validAltitude: Double?
+        if validCoord != nil, let altitudeMeters, altitudeMeters.isFinite {
+            validAltitude = altitudeMeters
+        } else {
+            validAltitude = nil
+        }
+
+        return PhotoMetadata(
+            localIdentifier: localIdentifier,
+            creationDate: creationDate,
+            relativeDateText: relativeDateText,
+            fullDateText: fullDateText,
+            deviceModel: deviceModel,
+            aperture: aperture,
+            shutterSpeed: shutterSpeed,
+            iso: iso,
+            focalLength: focalLength,
+            fileName: fileName,
+            resolutionText: resolutionText,
+            fileSizeBytes: max(0, fileSizeBytes),
+            fileSizeText: fileSizeText,
+            duration: duration.flatMap { $0.isFinite ? $0 : nil },
+            coordinate: validCoord,
+            altitudeMeters: validAltitude,
+            isVideo: isVideo
+        )
+    }
+}
+
+struct FlightPackLocationDTO: Codable, Equatable {
+    let shortText: String
+    let landmarkText: String?
+    let regionText: String?
+
+    init(from location: ResolvedLocation) {
+        self.shortText = location.shortText
+        self.landmarkText = location.landmarkText
+        self.regionText = location.regionText
+    }
+
+    func toResolvedLocation() -> ResolvedLocation {
+        ResolvedLocation(
+            shortText: shortText,
+            landmarkText: landmarkText,
+            regionText: regionText
+        )
+    }
+}
+
+struct FlightPackRGB: Codable, Equatable {
+    let red: Double
+    let green: Double
+    let blue: Double
+}
+
+struct FlightPackEntry: Identifiable, Codable, Equatable {
+    let id: String
+    let categoryRaw: String
+    let isVideo: Bool
+    let isLivePhoto: Bool
+    let creationDate: Date?
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let duration: TimeInterval
+    let isFavorite: Bool
+    let originalBytes: Int64
+    let cachedBytes: Int64
+    let photoFileName: String?
+    let videoFileName: String?
+    let liveVideoFileName: String?
+    let metadata: FlightPackMetadataDTO?
+    let resolvedLocation: FlightPackLocationDTO?
+    let dominantColors: [FlightPackRGB]?
+    let cachedAt: Date
+}
+
+struct FlightPackManifest: Codable, Equatable {
+    var config: FlightPackConfig
+    var entries: [FlightPackEntry]
+    var plannedPhotoIDs: [String]
+    var plannedVideoIDs: [String]
+    var isComplete: Bool
+    var updatedAt: Date
+
+    var photoEntries: [FlightPackEntry] {
+        entries.filter { !$0.isVideo }
+    }
+
+    var videoEntries: [FlightPackEntry] {
+        entries.filter(\.isVideo)
+    }
+
+    var totalCachedBytes: Int64 {
+        entries.reduce(0) { partial, entry in
+            let safe = max(0, entry.cachedBytes)
+            let (sum, overflow) = partial.addingReportingOverflow(safe)
+            return overflow ? Int64.max : sum
+        }
+    }
+}
+
+struct FlightPackProgress: Equatable {
+    var completedCount: Int = 0
+    var totalCount: Int = 0
+    var currentPhase: String = ""
+    var bytesWritten: Int64 = 0
+    var skippedCount: Int = 0
+    var failedCount: Int = 0
+
+    var fraction: Double {
+        guard totalCount > 0 else { return 0 }
+        let ratio = Double(completedCount) / Double(totalCount)
+        guard ratio.isFinite else { return 0 }
+        return min(1.0, max(0.0, ratio))
+    }
 }
 
 enum PhotoAuthorizationState: Equatable {

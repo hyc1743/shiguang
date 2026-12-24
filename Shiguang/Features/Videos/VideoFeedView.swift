@@ -8,6 +8,7 @@ struct VideoFeedView: View {
     let isSuspendedByModal: Bool
     let onOpenBatchSize: () -> Void
     let onOpenTrashSummary: (String) -> Void
+    let onOpenFlightMode: (() -> Void)?
 
     @EnvironmentObject private var photoService: PhotoLibraryService
     @EnvironmentObject private var settingsStore: SettingsStore
@@ -15,6 +16,7 @@ struct VideoFeedView: View {
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var resumeStore: ResumeSessionStore
+    @EnvironmentObject private var flightPackService: FlightPackService
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
 
@@ -73,12 +75,14 @@ struct VideoFeedView: View {
         isActiveTab: Bool,
         isSuspendedByModal: Bool = false,
         onOpenBatchSize: @escaping () -> Void,
-        onOpenTrashSummary: @escaping (String) -> Void
+        onOpenTrashSummary: @escaping (String) -> Void,
+        onOpenFlightMode: (() -> Void)? = nil
     ) {
         self.isActiveTab = isActiveTab
         self.isSuspendedByModal = isSuspendedByModal
         self.onOpenBatchSize = onOpenBatchSize
         self.onOpenTrashSummary = onOpenTrashSummary
+        self.onOpenFlightMode = onOpenFlightMode
     }
 
     private var currentItem: MediaItem? {
@@ -118,7 +122,10 @@ struct VideoFeedView: View {
     }
 
     private func allowNetwork(for item: MediaItem) -> Bool {
-        !settingsStore.featureFlags.dataSaverMode || forceAllowNetworkIDs.contains(item.id)
+        if flightPackService.isFlightModeActive {
+            return false
+        }
+        return !settingsStore.featureFlags.dataSaverMode || forceAllowNetworkIDs.contains(item.id)
     }
 
     var body: some View {
@@ -208,6 +215,13 @@ struct VideoFeedView: View {
             } else {
                 syncPlaybackAllowance()
                 if isActiveTab && hasLoadedBatch {
+                    if flightPackService.isFlightModeActive {
+                        let validIDs = Set(flightPackService.videoItems(in: photoService, excluding: trashStore.idSet).map(\.id))
+                        if (items.isEmpty && !validIDs.isEmpty) || items.contains(where: { !validIDs.contains($0.id) }) {
+                            loadNewBatch(clearSavedSession: false)
+                            return
+                        }
+                    }
                     activateCurrentIndexIfNeeded()
                 }
             }
@@ -270,6 +284,14 @@ struct VideoFeedView: View {
                 showToast("下次抽取将使用每组 \(newSize) 个视频")
             }
         }
+        .onChange(of: flightPackService.isFlightModeActive) { _ in
+            guard hasLoadedBatch else { return }
+            resolvedLocations.removeAll()
+            cloudOnlyMap.removeAll()
+            forceAllowNetworkIDs.removeAll()
+            thumbnails.removeAll()
+            loadNewBatch(clearSavedSession: false)
+        }
         .onChange(of: photoService.libraryRevision) { _ in
             guard hasLoadedBatch else { return }
             reconcileWithPhotoLibrary()
@@ -283,6 +305,7 @@ struct VideoFeedView: View {
                 .environmentObject(statsStore)
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
+                .environmentObject(flightPackService)
         }
         .sheet(isPresented: $showScopeFilterSheet) {
             ScopeFilterSheet(
@@ -453,56 +476,89 @@ struct VideoFeedView: View {
             guard isCurrent, !isTransitioningPage, !isScrubDragging else { return }
             handleSingleTapPlayPause(item: item)
         }
-        .task(id: "\(item.id)-\(Int(pageSize.width))-\(allowNetwork(for: item))") {
+        .task(id: "\(item.id)-\(Int(pageSize.width))-\(allowNetwork(for: item))-\(flightPackService.isFlightModeActive)") {
             await loadThumbnailIfNeeded(for: item, viewSize: pageSize)
         }
     }
 
     private func retryOverlay(for item: MediaItem) -> some View {
-        let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode
+        let inFlightMode = flightPackService.isFlightModeActive
+        let blockedByDataSaver = !inFlightMode
+            && settingsStore.featureFlags.dataSaverMode
             && !forceAllowNetworkIDs.contains(item.id)
             && playback.loadedWithoutNetwork
 
         return VStack(spacing: 12) {
-            Image(systemName: blockedByDataSaver ? "icloud.and.arrow.down" : "icloud.slash")
+            Image(systemName: inFlightMode ? "airplane" : (blockedByDataSaver ? "icloud.and.arrow.down" : "icloud.slash"))
                 .font(.system(size: 28, weight: .medium))
                 .foregroundColor(.white.opacity(0.9))
 
-            Text(blockedByDataSaver ? "省流量模式：仅播放本地视频" : "视频暂无法播放，请检查网络或稍后重试")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(.white.opacity(0.95))
-                .multilineTextAlignment(.center)
+            Text(
+                inFlightMode
+                    ? "离线视频文件不可用"
+                    : (blockedByDataSaver ? "省流量模式：仅播放本地视频" : "视频暂无法播放，请检查网络或稍后重试")
+            )
+            .font(.system(size: 14, weight: .medium))
+            .foregroundColor(.white.opacity(0.95))
+            .multilineTextAlignment(.center)
 
-            if blockedByDataSaver {
+            if inFlightMode {
+                Text("可能已被清理或未完整缓存")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.72))
+                    .multilineTextAlignment(.center)
+            } else if blockedByDataSaver {
                 Text("此视频位于 iCloud 云端，未自动下载")
                     .font(.system(size: 12))
                     .foregroundColor(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
             }
 
-            Button {
-                HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
-                if blockedByDataSaver {
-                    forceAllowNetworkIDs.insert(item.id)
+            if inFlightMode {
+                if let onOpenFlightMode {
+                    Button {
+                        HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                        onOpenFlightMode()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "airplane")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("打开飞行模式")
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .background(DesignTokens.accentIndigo)
+                        .clipShape(Capsule())
+                    }
                 }
-                playback.loadAndPlay(
-                    item: item,
-                    using: photoService,
-                    allowNetwork: true,
-                    forceReload: true
-                )
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: blockedByDataSaver ? "arrow.down.circle.fill" : "arrow.clockwise")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(blockedByDataSaver ? "本次加载此视频" : "重新加载")
-                        .font(.system(size: 14, weight: .semibold))
+            } else {
+                Button {
+                    HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                    if blockedByDataSaver {
+                        forceAllowNetworkIDs.insert(item.id)
+                    }
+                    playback.loadAndPlay(
+                        item: item,
+                        using: photoService,
+                        localURL: nil,
+                        allowNetwork: true,
+                        forceReload: true
+                    )
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: blockedByDataSaver ? "arrow.down.circle.fill" : "arrow.clockwise")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(blockedByDataSaver ? "本次加载此视频" : "重新加载")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 9)
+                    .background(DesignTokens.accentIndigo)
+                    .clipShape(Capsule())
                 }
-                .foregroundColor(.white)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 9)
-                .background(DesignTokens.accentIndigo)
-                .clipShape(Capsule())
             }
         }
         .padding(.horizontal, 24)
@@ -543,7 +599,10 @@ struct VideoFeedView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
 
-            if hasActiveFilter {
+            if flightPackService.isFlightModeActive {
+                flightModePill
+                    .padding(.top, 8)
+            } else if hasActiveFilter {
                 activeFilterChip
                     .padding(.top, 8)
             }
@@ -567,6 +626,27 @@ struct VideoFeedView: View {
                     .padding(.bottom, tabBarClearance)
             }
         }
+    }
+
+    private var flightModePill: some View {
+        Button {
+            HapticService.selection(enabled: settingsStore.hapticsEnabled)
+            onOpenFlightMode?()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "airplane")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(DesignTokens.accentBlue)
+                Text("飞行模式 · 离线播放")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.95))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .glassCapsule()
+        }
+        .buttonStyle(.plain)
+        .disabled(onOpenFlightMode == nil)
     }
 
     private var activeFilterChip: some View {
@@ -672,6 +752,19 @@ struct VideoFeedView: View {
                     Label("调整每组数量", systemImage: "slider.horizontal.3")
                 }
 
+                if settingsStore.featureFlags.flightModeEnabled, let onOpenFlightMode {
+                    Divider()
+
+                    Button {
+                        onOpenFlightMode()
+                    } label: {
+                        Label(
+                            flightPackService.isFlightModeActive ? "飞行模式（已开启）" : "飞行模式",
+                            systemImage: "airplane"
+                        )
+                    }
+                }
+
                 Divider()
 
                 Button {
@@ -752,9 +845,15 @@ struct VideoFeedView: View {
         let displayDuration = playback.activeAssetID == item.id && playback.duration > 0
             ? playback.duration
             : item.duration
-        let locationText = resolvedLocations[item.id]?.shortText
-        let showSize = settingsStore.featureFlags.showFileSizeBadge && item.estimatedBytes > 0
-        let showCloud = settingsStore.featureFlags.showICloudBadge && cloudOnlyMap[item.id] == true
+        let locationText = flightPackService.cachedLocation(for: item.id)?.shortText
+            ?? resolvedLocations[item.id]?.shortText
+        let displayBytes = item.estimatedBytes > 0
+            ? item.estimatedBytes
+            : (flightPackService.cachedOriginalBytes(for: item.id) ?? 0)
+        let showSize = settingsStore.featureFlags.showFileSizeBadge && displayBytes > 0
+        let showCloud = !flightPackService.isFlightModeActive
+            && settingsStore.featureFlags.showICloudBadge
+            && cloudOnlyMap[item.id] == true
 
         return Button {
             HapticService.selection(enabled: settingsStore.hapticsEnabled)
@@ -782,7 +881,7 @@ struct VideoFeedView: View {
                     }
 
                     if showSize {
-                        Text(Formatters.formatBytes(item.estimatedBytes))
+                        Text(Formatters.formatBytes(displayBytes))
                             .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                             .foregroundColor(.white.opacity(0.92))
                             .padding(.horizontal, 6.5)
@@ -1056,7 +1155,8 @@ struct VideoFeedView: View {
     }
 
     private var emptyLibraryView: some View {
-        let filtered = hasActiveFilter || hasActiveExclusions
+        let inFlightMode = flightPackService.isFlightModeActive
+        let filtered = !inFlightMode && (hasActiveFilter || hasActiveExclusions)
 
         return VStack(spacing: 18) {
             ZStack {
@@ -1064,19 +1164,31 @@ struct VideoFeedView: View {
                     .fill(DesignTokens.glassFill)
                     .frame(width: 78, height: 78)
                     .overlay(Circle().stroke(DesignTokens.glassBorder, lineWidth: 1))
-                Image(systemName: filtered ? "line.3.horizontal.decrease.circle" : "play.rectangle.on.rectangle")
-                    .font(.system(size: 30, weight: .medium))
-                    .foregroundColor(DesignTokens.textSecondary)
+                Image(
+                    systemName: inFlightMode
+                        ? "airplane"
+                        : (filtered ? "line.3.horizontal.decrease.circle" : "play.rectangle.on.rectangle")
+                )
+                .font(.system(size: 30, weight: .medium))
+                .foregroundColor(inFlightMode ? DesignTokens.accentBlue : DesignTokens.textSecondary)
             }
 
             VStack(spacing: 6) {
-                Text(filtered ? "当前筛选条件下没有视频" : "相册里还没有视频")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(DesignTokens.textPrimary)
                 Text(
-                    filtered
-                        ? "可以调整筛选范围、排序方式或排除规则后再试。"
-                        : "录制或导入视频后，即可在这里像刷短视频一样轻松回顾与清理。"
+                    inFlightMode
+                        ? "当前飞行包未包含视频"
+                        : (filtered ? "当前筛选条件下没有视频" : "相册里还没有视频")
+                )
+                .font(.system(size: 20, weight: .bold))
+                .foregroundColor(DesignTokens.textPrimary)
+                Text(
+                    inFlightMode
+                        ? "你可以在飞行模式中离线添加视频，没网也能流畅刷看。"
+                        : (
+                            filtered
+                                ? "可以调整筛选范围、排序方式或排除规则后再试。"
+                                : "录制或导入视频后，即可在这里像刷短视频一样轻松回顾与清理。"
+                        )
                 )
                 .font(.system(size: 14))
                 .foregroundColor(DesignTokens.textSecondary)
@@ -1085,42 +1197,62 @@ struct VideoFeedView: View {
             }
 
             VStack(spacing: 10) {
-                if hasActiveFilter {
+                if inFlightMode {
+                    if let onOpenFlightMode {
+                        Button {
+                            HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                            onOpenFlightMode()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "airplane")
+                                Text("打开飞行模式添加")
+                            }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 12)
+                            .background(DesignTokens.accentIndigo)
+                            .clipShape(Capsule())
+                        }
+                    }
+                } else {
+                    if hasActiveFilter {
+                        Button {
+                            HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                            resetVideoFiltersAndReload()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.uturn.backward")
+                                Text("重置筛选条件")
+                            }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 12)
+                            .background(DesignTokens.accentIndigo)
+                            .clipShape(Capsule())
+                        }
+                    }
+
                     Button {
                         HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
-                        resetVideoFiltersAndReload()
+                        loadNewBatch(clearSavedSession: true)
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "arrow.uturn.backward")
-                            Text("重置筛选条件")
+                            Image(systemName: "arrow.clockwise")
+                            Text("重新检查")
                         }
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.white)
                         .padding(.horizontal, 22)
                         .padding(.vertical, 12)
-                        .background(DesignTokens.accentIndigo)
+                        .background(hasActiveFilter ? DesignTokens.surfaceElevated : DesignTokens.accentIndigo)
+                        .overlay(
+                            Capsule()
+                                .stroke(DesignTokens.glassBorder, lineWidth: hasActiveFilter ? 1 : 0)
+                        )
                         .clipShape(Capsule())
                     }
-                }
-
-                Button {
-                    HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
-                    loadNewBatch(clearSavedSession: true)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.clockwise")
-                        Text("重新检查")
-                    }
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 12)
-                    .background(hasActiveFilter ? DesignTokens.surfaceElevated : DesignTokens.accentIndigo)
-                    .overlay(
-                        Capsule()
-                            .stroke(DesignTokens.glassBorder, lineWidth: hasActiveFilter ? 1 : 0)
-                    )
-                    .clipShape(Capsule())
                 }
             }
         }
@@ -1341,6 +1473,11 @@ struct VideoFeedView: View {
         }
         didAttemptResumeRestore = true
 
+        if flightPackService.isFlightModeActive {
+            loadNewBatch(clearSavedSession: false)
+            return
+        }
+
         if settingsStore.featureFlags.resumeProgressEnabled,
            let saved = resumeStore.loadVideoSession(),
            saved.categoryRaw == MediaCategory.videos.rawValue,
@@ -1396,12 +1533,46 @@ struct VideoFeedView: View {
         cancelPendingTasks()
         playback.stopAndRelease()
 
-        if clearSavedSession {
+        if clearSavedSession && !flightPackService.isFlightModeActive {
             resumeStore.clearVideoSession()
         }
 
         let targetBatchID = UUID()
         batchID = targetBatchID
+
+        if flightPackService.isFlightModeActive {
+            let offlineBatch = flightPackService.videoItems(
+                in: photoService,
+                excluding: trashStore.idSet
+            )
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                isPreparingBatch = false
+                batchLoadTask = nil
+                items = offlineBatch
+                currentIndex = 0
+                resetInteractionAndTransitionState(cancelScrub: false)
+                isExportingShare = false
+                undoStack.removeAll()
+                viewedIDsInBatch.removeAll()
+                favoritedIDsInBatch.removeAll()
+                deletedIDsInBatch.removeAll()
+                thumbnails.removeAll()
+                cloudOnlyMap.removeAll()
+                forceAllowNetworkIDs.removeAll()
+                batchStartedWithItems = !offlineBatch.isEmpty
+                hasLoadedBatch = true
+            }
+            if showAutoAdvanceToast && !offlineBatch.isEmpty {
+                showToast("已重新加载离线视频")
+            }
+            if isActiveTab && !isSuspendedByModal {
+                activateCurrentIndexIfNeeded()
+            }
+            return
+        }
+
         isPreparingBatch = true
 
         let targetSize = settingsStore.videoBatchSize
@@ -1496,12 +1667,25 @@ struct VideoFeedView: View {
             return
         }
 
+        let inFlightMode = flightPackService.isFlightModeActive
+        let localURL = inFlightMode ? flightPackService.localVideoURL(for: item.id) : nil
         let permitNetwork = allowNetwork(for: item)
-        playback.loadAndPlay(item: item, using: photoService, allowNetwork: permitNetwork)
+        playback.loadAndPlay(
+            item: item,
+            using: photoService,
+            localURL: localURL,
+            allowNetwork: permitNetwork
+        )
         if let nextItem = (currentIndex + 1 < items.count) ? items[currentIndex + 1] : nil {
-            playback.prefetchNext(item: nextItem, using: photoService, allowNetwork: allowNetwork(for: nextItem))
+            let nextLocalURL = inFlightMode ? flightPackService.localVideoURL(for: nextItem.id) : nil
+            playback.prefetchNext(
+                item: nextItem,
+                using: photoService,
+                localURL: nextLocalURL,
+                allowNetwork: allowNetwork(for: nextItem)
+            )
         } else {
-            playback.prefetchNext(item: nil, using: photoService, allowNetwork: permitNetwork)
+            playback.prefetchNext(item: nil, using: photoService, localURL: nil, allowNetwork: permitNetwork)
         }
 
         if !viewedIDsInBatch.contains(item.id) {
@@ -1535,6 +1719,7 @@ struct VideoFeedView: View {
     }
 
     private func persistSessionIfNeeded() {
+        guard !flightPackService.isFlightModeActive else { return }
         guard settingsStore.featureFlags.resumeProgressEnabled else { return }
         guard hasLoadedBatch, batchStartedWithItems, !items.isEmpty else { return }
         guard currentIndex < items.count else {
@@ -1577,6 +1762,12 @@ struct VideoFeedView: View {
     private func handleSingleTapPlayPause(item: MediaItem) {
         guard playback.activeAssetID == item.id else { return }
         if playback.loadFailed {
+            if flightPackService.isFlightModeActive {
+                if let onOpenFlightMode {
+                    onOpenFlightMode()
+                }
+                return
+            }
             let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode
                 && !forceAllowNetworkIDs.contains(item.id)
                 && playback.loadedWithoutNetwork
@@ -1584,6 +1775,7 @@ struct VideoFeedView: View {
                 playback.loadAndPlay(
                     item: item,
                     using: photoService,
+                    localURL: nil,
                     allowNetwork: allowNetwork(for: item),
                     forceReload: true
                 )
@@ -1655,6 +1847,16 @@ struct VideoFeedView: View {
     private func shareVideo(item: MediaItem) {
         guard !isExportingShare else { return }
         HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+
+        if flightPackService.isFlightModeActive {
+            if let localURL = flightPackService.localVideoURL(for: item.id) {
+                sharePayload = SharePayload(items: [localURL])
+            } else {
+                showToast("飞行模式下暂无法导出原视频")
+            }
+            return
+        }
+
         isExportingShare = true
         let requestBatchID = batchID
         let targetID = item.id
@@ -1750,7 +1952,13 @@ struct VideoFeedView: View {
         trashStore.remove(id: entry.item.id)
         deletedIDsInBatch.remove(entry.item.id)
 
-        let refreshedItem = photoService.fetchMediaItems(byLocalIdentifiers: [entry.item.id]).first
+        let refreshedItem: MediaItem?
+        if flightPackService.isFlightModeActive {
+            refreshedItem = flightPackService.videoItems(in: photoService).first(where: { $0.id == entry.item.id })
+                ?? photoService.fetchMediaItems(byLocalIdentifiers: [entry.item.id]).first
+        } else {
+            refreshedItem = photoService.fetchMediaItems(byLocalIdentifiers: [entry.item.id]).first
+        }
         guard let itemToRestore = refreshedItem else {
             showToast("该视频已不在相册中")
             return
@@ -1777,7 +1985,8 @@ struct VideoFeedView: View {
 
     private func reconcileWithPhotoLibrary() {
         if items.isEmpty {
-            if !batchStartedWithItems
+            if !flightPackService.isFlightModeActive
+                && !batchStartedWithItems
                 && !isPreparingBatch
                 && isActiveTab
                 && !isSuspendedByModal
@@ -1889,6 +2098,22 @@ struct VideoFeedView: View {
 
     private func loadThumbnailIfNeeded(for item: MediaItem, viewSize: CGSize) async {
         guard thumbnails[item.id] == nil else { return }
+
+        if flightPackService.isFlightModeActive || flightPackService.containsEntry(id: item.id) {
+            if let localImage = await flightPackService.loadLocalImage(for: item.id) {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard !Task.isCancelled,
+                          items.contains(where: { $0.id == item.id }) else { return }
+                    thumbnails[item.id] = localImage
+                }
+                return
+            }
+            if flightPackService.isFlightModeActive {
+                return
+            }
+        }
+
         let scale = displayScale > 0 ? displayScale : 2.0
         let targetSize = CGSize(
             width: min(max(viewSize.width * scale, 540), 1290),
@@ -1911,6 +2136,15 @@ struct VideoFeedView: View {
     }
 
     private func loadBadgesIfNeeded(for item: MediaItem) {
+        if flightPackService.isFlightModeActive {
+            if item.estimatedBytes <= 0, let cachedBytes = flightPackService.cachedOriginalBytes(for: item.id), cachedBytes > 0 {
+                if let idx = items.firstIndex(where: { $0.id == item.id }) {
+                    items[idx] = items[idx].withEstimatedBytes(cachedBytes)
+                }
+            }
+            return
+        }
+
         let needsSize = settingsStore.featureFlags.showFileSizeBadge && item.estimatedBytes <= 0
         let needsCloud = settingsStore.featureFlags.showICloudBadge && cloudOnlyMap[item.id] == nil
         guard needsSize || needsCloud else { return }
@@ -1958,6 +2192,12 @@ struct VideoFeedView: View {
     }
 
     private func resolveLocationIfNeeded(for item: MediaItem) {
+        if resolvedLocations[item.id] == nil, let cached = flightPackService.cachedLocation(for: item.id) {
+            resolvedLocations[item.id] = cached
+            return
+        }
+        guard !flightPackService.isFlightModeActive else { return }
+
         guard resolvedLocations[item.id] == nil,
               !locationLookupInFlight.contains(item.id),
               let location = item.asset.location else {

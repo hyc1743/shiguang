@@ -5,6 +5,7 @@ struct CategoryMenuButton: View {
     let onSelectCategory: (MediaCategory) -> Void
     let onOpenBatchSize: () -> Void
     var onOpenScopeFilter: (() -> Void)? = nil
+    var onOpenFlightMode: (() -> Void)? = nil
 
     var body: some View {
         Menu {
@@ -28,6 +29,14 @@ struct CategoryMenuButton: View {
                     onOpenScopeFilter()
                 } label: {
                     Label("筛选与排序", systemImage: "line.3.horizontal.decrease.circle")
+                }
+            }
+
+            if let onOpenFlightMode {
+                Button {
+                    onOpenFlightMode()
+                } label: {
+                    Label("飞行模式", systemImage: "airplane")
                 }
             }
 

@@ -6,6 +6,8 @@ struct SettingsSheet: View {
     @EnvironmentObject private var statsStore: StatsStore
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var photoService: PhotoLibraryService
+    @EnvironmentObject private var trashStore: PendingTrashStore
+    @EnvironmentObject private var flightPackService: FlightPackService
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -15,6 +17,7 @@ struct SettingsSheet: View {
     @State private var showResetStatsAlert: Bool = false
     @State private var showFeatureCenter: Bool = false
     @State private var showExcludedAlbums: Bool = false
+    @State private var showFlightMode: Bool = false
     @State private var isUpdatingReminder: Bool = false
     @State private var showReminderDeniedAlert: Bool = false
 
@@ -23,7 +26,7 @@ struct SettingsSheet: View {
     ]
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
     }
 
     var body: some View {
@@ -61,10 +64,23 @@ struct SettingsSheet: View {
             FeatureCenterView()
                 .environmentObject(settingsStore)
                 .environmentObject(photoService)
+                .environmentObject(statsStore)
+                .environmentObject(seenStore)
+                .environmentObject(trashStore)
+                .environmentObject(flightPackService)
         }
         .sheet(isPresented: $showExcludedAlbums) {
             ExcludedAlbumsSheet()
                 .environmentObject(settingsStore)
+        }
+        .sheet(isPresented: $showFlightMode) {
+            FlightModeView()
+                .environmentObject(flightPackService)
+                .environmentObject(photoService)
+                .environmentObject(settingsStore)
+                .environmentObject(seenStore)
+                .environmentObject(trashStore)
+                .environmentObject(statsStore)
         }
         .alert("重置已回顾记录？", isPresented: $showResetSeenAlert) {
             Button("取消", role: .cancel) {}
@@ -146,6 +162,42 @@ struct SettingsSheet: View {
                                 .font(.system(size: 12))
                                 .monospacedDigit()
                                 .foregroundColor(DesignTokens.textSecondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(DesignTokens.textTertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                divider
+
+                Button {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    showFlightMode = true
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(DesignTokens.accentBlue.opacity(0.2))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "airplane")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(DesignTokens.accentBlue)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("飞行模式")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(DesignTokens.textPrimary)
+                            Text(flightModeStatusText)
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundColor(DesignTokens.textSecondary)
+                                .lineLimit(1)
                         }
                         Spacer()
                         Image(systemName: "chevron.right")
@@ -586,6 +638,17 @@ struct SettingsSheet: View {
             .fill(DesignTokens.subtleDivider)
             .frame(height: 0.75)
             .padding(.leading, 16)
+    }
+
+    private var flightModeStatusText: String {
+        let total = flightPackService.cachedPhotoCount + flightPackService.cachedVideoCount
+        if flightPackService.isFlightModeActive {
+            return "飞行中 · 已缓存 \(total) 项"
+        }
+        if flightPackService.hasPack {
+            return "已就绪 · \(flightPackService.cachedPhotoCount) 张 · \(Formatters.formatBytes(flightPackService.totalCachedBytes))"
+        }
+        return "提前离线打包，没网也能零流量整理"
     }
 
     private var authStatusText: String {

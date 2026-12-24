@@ -20,6 +20,7 @@ struct CardDragFeedback: Equatable {
 struct PhotoCardView: View {
     @EnvironmentObject private var photoService: PhotoLibraryService
     @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var flightPackService: FlightPackService
 
     let item: MediaItem
     let isTopCard: Bool
@@ -47,6 +48,7 @@ struct PhotoCardView: View {
     let onSingleTapImage: () -> Void
     let onDoubleTapImage: () -> Void
     let onLivePhotoUnavailable: (Bool) -> Void
+    var onFlightLiveUnavailable: () -> Void = {}
 
     @State private var loadedImage: UIImage?
     @State private var loadFailed: Bool = false
@@ -56,6 +58,7 @@ struct PhotoCardView: View {
     @State private var retryToken: Int = 0
     @State private var resolvedLocation: ResolvedLocation?
     @State private var livePhoto: PHLivePhoto?
+    @State private var localLiveVideoURL: URL?
     @State private var isLoadingLivePhoto: Bool = false
     @State private var activePlayToken: UUID?
     @State private var isShowingLiveOverlay: Bool = false
@@ -66,6 +69,17 @@ struct PhotoCardView: View {
     @State private var tapSuppressResetTask: Task<Void, Never>?
 
     private let cardCornerRadius: CGFloat = 28
+
+    private var isOfflineEntry: Bool {
+        flightPackService.isFlightModeActive || flightPackService.containsEntry(id: item.id)
+    }
+
+    private var effectiveEstimatedBytes: Int64 {
+        if let cached = flightPackService.cachedOriginalBytes(for: item.id), cached > 0 {
+            return cached
+        }
+        return item.estimatedBytes
+    }
 
     private var prefersContainedDisplay: Bool {
         let ratio: CGFloat
@@ -88,22 +102,41 @@ struct PhotoCardView: View {
 
                 cardMediaContent(size: size)
 
-                if isTopCard && isShowingLiveOverlay, let livePhoto, let playToken = activePlayToken {
-                    LivePhotoView(
-                        livePhoto: livePhoto,
-                        playToken: playToken,
-                        onPlaybackEnded: { endedToken in
-                            guard activePlayToken == endedToken else { return }
-                            withAnimation(.easeOut(duration: 0.22)) {
-                                isShowingLiveOverlay = false
-                                activePlayToken = nil
+                if isTopCard && isShowingLiveOverlay, let playToken = activePlayToken {
+                    if let localLiveVideoURL {
+                        LocalLiveVideoView(
+                            videoURL: localLiveVideoURL,
+                            playToken: playToken,
+                            useFillGravity: !prefersContainedDisplay,
+                            onPlaybackEnded: { endedToken in
+                                guard activePlayToken == endedToken else { return }
+                                withAnimation(.easeOut(duration: 0.22)) {
+                                    isShowingLiveOverlay = false
+                                    activePlayToken = nil
+                                }
                             }
-                        }
-                    )
-                    .id(playToken)
-                    .frame(width: size.width, height: size.height)
-                    .background(Color.black.opacity(0.28))
-                    .transition(.opacity)
+                        )
+                        .id(playToken)
+                        .frame(width: size.width, height: size.height)
+                        .background(Color.black.opacity(0.28))
+                        .transition(.opacity)
+                    } else if let livePhoto {
+                        LivePhotoView(
+                            livePhoto: livePhoto,
+                            playToken: playToken,
+                            onPlaybackEnded: { endedToken in
+                                guard activePlayToken == endedToken else { return }
+                                withAnimation(.easeOut(duration: 0.22)) {
+                                    isShowingLiveOverlay = false
+                                    activePlayToken = nil
+                                }
+                            }
+                        )
+                        .id(playToken)
+                        .frame(width: size.width, height: size.height)
+                        .background(Color.black.opacity(0.28))
+                        .transition(.opacity)
+                    }
                 }
 
                 // Subtle top & bottom gradient scrims for crisp readability.
@@ -135,7 +168,9 @@ struct PhotoCardView: View {
                         .allowsHitTesting(false)
                 }
 
-                if isTopCard && (isQueuedForDelete || (showICloudBadge && isInCloudOnly) || (showFileSizeBadge && item.estimatedBytes > 0)) {
+                let shouldShowCloudBadge = showICloudBadge && isInCloudOnly && !isOfflineEntry
+                let shouldShowSizeBadge = showFileSizeBadge && effectiveEstimatedBytes > 0
+                if isTopCard && (isQueuedForDelete || shouldShowCloudBadge || shouldShowSizeBadge) {
                     VStack {
                         HStack(spacing: 6) {
                             if isQueuedForDelete {
@@ -158,7 +193,7 @@ struct PhotoCardView: View {
                                 )
                             }
 
-                            if showICloudBadge && isInCloudOnly {
+                            if shouldShowCloudBadge {
                                 HStack(spacing: 3) {
                                     Image(systemName: "icloud")
                                         .font(.system(size: 10, weight: .semibold))
@@ -171,8 +206,8 @@ struct PhotoCardView: View {
                                 .glassCapsule()
                             }
 
-                            if showFileSizeBadge && item.estimatedBytes > 0 {
-                                Text(Formatters.formatBytes(item.estimatedBytes))
+                            if shouldShowSizeBadge {
+                                Text(Formatters.formatBytes(effectiveEstimatedBytes))
                                     .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                     .foregroundColor(.white.opacity(0.92))
                                     .padding(.horizontal, 8)
@@ -252,13 +287,15 @@ struct PhotoCardView: View {
                     .stroke(DesignTokens.glassBorder.opacity(isTopCard ? 0.9 : 0.45), lineWidth: 0.9)
             )
             .shadow(color: Color.black.opacity(isTopCard ? 0.48 : 0.28), radius: isTopCard ? 26 : 14, x: 0, y: isTopCard ? 16 : 8)
-            .task(id: "\(item.id)-\(retryToken)-\(dataSaverMode)") {
+            .task(id: "\(item.id)-\(retryToken)-\(dataSaverMode)-\(flightPackService.isFlightModeActive)") {
                 await loadCardImage(targetPixelSize: targetPixelSize)
             }
-            .task(id: "\(item.id)-\(isTopCard || isNearTop)-\(showICloudBadge || dataSaverMode)") {
+            .task(id: "\(item.id)-\(isTopCard || isNearTop)-\(showICloudBadge || dataSaverMode)-\(flightPackService.isFlightModeActive)") {
                 guard isTopCard || isNearTop else { return }
-                if showICloudBadge || dataSaverMode {
+                if !isOfflineEntry && (showICloudBadge || dataSaverMode) {
                     isInCloudOnly = photoService.isAssetInCloudOnly(item.asset)
+                } else {
+                    isInCloudOnly = false
                 }
                 await loadLocation()
             }
@@ -292,6 +329,7 @@ struct PhotoCardView: View {
                 loadedImage = nil
                 retryToken = 0
                 livePhoto = nil
+                localLiveVideoURL = nil
                 resolvedLocation = nil
                 loadFailed = false
                 failedUnderDataSaver = false
@@ -681,7 +719,18 @@ struct PhotoCardView: View {
 
     private func loadCardImage(targetPixelSize: CGSize) async {
         let currentID = item.id
-        let allowNetwork = !dataSaverMode || allowOneTimeNetwork
+
+        // Prefer offline Flight Pack cache when available or active (zero network calls).
+        if isOfflineEntry, let cachedImage = await flightPackService.loadLocalImage(for: currentID) {
+            guard !Task.isCancelled, item.id == currentID else { return }
+            loadedImage = cachedImage
+            loadFailed = false
+            failedUnderDataSaver = false
+            onImageLoaded(currentID, cachedImage)
+            return
+        }
+
+        let allowNetwork = !flightPackService.isFlightModeActive && (!dataSaverMode || allowOneTimeNetwork)
         let image = await photoService.requestImage(
             for: item.asset,
             targetSize: targetPixelSize,
@@ -697,14 +746,21 @@ struct PhotoCardView: View {
             failedUnderDataSaver = false
             onImageLoaded(currentID, image)
         } else {
-            failedUnderDataSaver = !allowNetwork
+            failedUnderDataSaver = !flightPackService.isFlightModeActive && !allowNetwork
             loadFailed = true
         }
     }
 
     private func loadLocation() async {
-        guard resolvedLocation == nil, let location = item.asset.location else { return }
+        guard resolvedLocation == nil else { return }
         let currentID = item.id
+
+        if let cached = flightPackService.cachedLocation(for: currentID) {
+            resolvedLocation = cached
+            return
+        }
+
+        guard !flightPackService.isFlightModeActive, let location = item.asset.location else { return }
         let resolved = await LocationGeocoderService.shared.resolve(location: location)
         guard !Task.isCancelled, item.id == currentID else { return }
         withAnimation(.easeInOut(duration: 0.25)) {
@@ -729,7 +785,23 @@ struct PhotoCardView: View {
         let currentID = item.id
         let asset = item.asset
 
+        if flightPackService.isFlightModeActive || flightPackService.hasCachedLiveVideo(for: currentID) {
+            if let cachedURL = flightPackService.localLiveVideoURL(for: currentID) {
+                localLiveVideoURL = cachedURL
+                withAnimation(.easeIn(duration: 0.15)) {
+                    isShowingLiveOverlay = true
+                }
+                activePlayToken = UUID()
+                return
+            }
+            if flightPackService.isFlightModeActive {
+                onFlightLiveUnavailable()
+                return
+            }
+        }
+
         if livePhoto != nil {
+            localLiveVideoURL = nil
             withAnimation(.easeIn(duration: 0.15)) {
                 isShowingLiveOverlay = true
             }
@@ -757,6 +829,7 @@ struct PhotoCardView: View {
                 onLivePhotoUnavailable(!allowNetwork)
                 return
             }
+            localLiveVideoURL = nil
             livePhoto = fetched
             withAnimation(.easeIn(duration: 0.15)) {
                 isShowingLiveOverlay = true

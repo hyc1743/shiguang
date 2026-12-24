@@ -39,6 +39,7 @@ struct ShiguangApp: App {
     @StateObject private var seenStore = SeenHistoryStore()
     @StateObject private var trashStore = PendingTrashStore()
     @StateObject private var resumeStore = ResumeSessionStore()
+    @StateObject private var flightPackService = FlightPackService()
 
     init() {
         AudioSessionService.configureAmbient()
@@ -54,6 +55,7 @@ struct ShiguangApp: App {
                 .environmentObject(seenStore)
                 .environmentObject(trashStore)
                 .environmentObject(resumeStore)
+                .environmentObject(flightPackService)
                 .preferredColorScheme(.dark)
         }
     }

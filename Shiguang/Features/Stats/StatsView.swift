@@ -9,12 +9,14 @@ struct StatsView: View {
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var photoService: PhotoLibraryService
+    @EnvironmentObject private var flightPackService: FlightPackService
 
     @State private var showSettings: Bool = false
     @State private var showFeatureCenter: Bool = false
     @State private var activeTool: ActiveTool? = nil
 
     private enum ActiveTool: String, Identifiable {
+        case flightMode
         case similar
         case blurry
         case liveToStill
@@ -46,9 +48,31 @@ struct StatsView: View {
         self.onOpenBatchSize = onOpenBatchSize
     }
 
+    private var flightModeSubtitle: String {
+        let total = flightPackService.cachedPhotoCount + flightPackService.cachedVideoCount
+        if flightPackService.isFlightModeActive {
+            return "飞行中 · 已缓存 \(total) 项"
+        }
+        if flightPackService.hasPack {
+            return "已就绪 · \(flightPackService.cachedPhotoCount) 张"
+        }
+        return "离线打包，没网也能刷"
+    }
+
     private var enabledToolCards: [ToolCardDescriptor] {
         var cards: [ToolCardDescriptor] = []
         let flags = settingsStore.featureFlags
+        if flags.flightModeEnabled {
+            cards.append(
+                ToolCardDescriptor(
+                    tool: .flightMode,
+                    title: "飞行模式",
+                    subtitle: flightModeSubtitle,
+                    icon: "airplane",
+                    accent: DesignTokens.accentBlue
+                )
+            )
+        }
         if flags.similarCleanupEnabled {
             cards.append(
                 ToolCardDescriptor(
@@ -143,6 +167,8 @@ struct StatsView: View {
                 .environmentObject(statsStore)
                 .environmentObject(seenStore)
                 .environmentObject(photoService)
+                .environmentObject(trashStore)
+                .environmentObject(flightPackService)
         }
         .sheet(isPresented: $showFeatureCenter) {
             FeatureCenterView()
@@ -151,9 +177,23 @@ struct StatsView: View {
                 .environmentObject(statsStore)
                 .environmentObject(trashStore)
                 .environmentObject(seenStore)
+                .environmentObject(flightPackService)
         }
         .sheet(item: $activeTool) { tool in
             switch tool {
+            case .flightMode:
+                FlightModeView(onOpenTrashSummary: {
+                    activeTool = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        onOpenTrashSummary()
+                    }
+                })
+                .environmentObject(flightPackService)
+                .environmentObject(photoService)
+                .environmentObject(settingsStore)
+                .environmentObject(seenStore)
+                .environmentObject(trashStore)
+                .environmentObject(statsStore)
             case .similar:
                 SimilarPhotosView()
                     .environmentObject(photoService)
@@ -178,6 +218,7 @@ struct StatsView: View {
                     .environmentObject(settingsStore)
                     .environmentObject(trashStore)
                     .environmentObject(statsStore)
+                    .environmentObject(flightPackService)
             }
         }
     }

@@ -1568,7 +1568,7 @@ private final class CloudAvailabilityCache: @unchecked Sendable {
     }
 }
 
-private final class StreamingFileWriter: @unchecked Sendable {
+final class StreamingFileWriter: @unchecked Sendable {
     private let lock = NSLock()
     private var handle: FileHandle?
     private var hasWriteError = false

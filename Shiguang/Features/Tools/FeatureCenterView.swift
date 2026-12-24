@@ -5,12 +5,17 @@ import UserNotifications
 struct FeatureCenterView: View {
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var photoService: PhotoLibraryService
+    @EnvironmentObject private var flightPackService: FlightPackService
+    @EnvironmentObject private var seenStore: SeenHistoryStore
+    @EnvironmentObject private var trashStore: PendingTrashStore
+    @EnvironmentObject private var statsStore: StatsStore
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showExcludedAlbumsSheet: Bool = false
+    @State private var showFlightModeSheet: Bool = false
     @State private var isUpdatingReminder: Bool = false
     @State private var reminderStatusMessage: String? = nil
     @State private var reminderNeedsSettings: Bool = false
@@ -47,6 +52,15 @@ struct FeatureCenterView: View {
                 .environmentObject(settingsStore)
                 .environmentObject(photoService)
         }
+        .sheet(isPresented: $showFlightModeSheet) {
+            FlightModeView()
+                .environmentObject(flightPackService)
+                .environmentObject(photoService)
+                .environmentObject(settingsStore)
+                .environmentObject(seenStore)
+                .environmentObject(trashStore)
+                .environmentObject(statsStore)
+        }
         .onAppear {
             checkReminderAuthorizationIfNeeded()
         }
@@ -71,7 +85,7 @@ struct FeatureCenterView: View {
                 Text("功能中心")
                     .font(.system(size: 24, weight: .bold))
                     .foregroundColor(DesignTokens.textPrimary)
-                Text("已开启 \(settingsStore.featureFlags.enabledToolsCount) / 4 项整理工具")
+                Text("已开启 \(settingsStore.featureFlags.enabledToolsCount) 项整理工具")
                     .font(.system(size: 12.5, weight: .medium))
                     .monospacedDigit()
                     .foregroundColor(DesignTokens.textSecondary)
@@ -269,6 +283,54 @@ struct FeatureCenterView: View {
     private var dataSaverAndMemorySection: some View {
         sectionContainer(title: "省流量与回忆") {
             VStack(spacing: 0) {
+                featureToggleRow(
+                    icon: "airplane",
+                    iconColor: DesignTokens.freedLime,
+                    title: "飞行模式（离线飞行包）",
+                    subtitle: "提前将照片与视频离线缓存到沙盒，没网也能刷",
+                    isOn: flagBinding(\.flightModeEnabled)
+                )
+
+                if settingsStore.featureFlags.flightModeEnabled {
+                    divider
+
+                    Button {
+                        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                        showFlightModeSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Spacer()
+                                .frame(width: 30)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("管理离线飞行包")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(DesignTokens.textPrimary)
+                                Text(flightPackSubtitle)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(
+                                        flightPackService.isFlightModeActive
+                                            ? DesignTokens.freedLime
+                                            : DesignTokens.textSecondary
+                                    )
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(DesignTokens.textTertiary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                divider
+
                 featureToggleRow(
                     icon: "antenna.radiowaves.left.and.right.slash",
                     iconColor: Color(hex: 0x5EC2B7),
@@ -538,6 +600,19 @@ struct FeatureCenterView: View {
         .disabled(isDisabled)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    private var flightPackSubtitle: String {
+        if flightPackService.isPacking {
+            return "正在打包 \(flightPackService.progress.completedCount) / \(flightPackService.progress.totalCount)…"
+        }
+        if flightPackService.isFlightModeActive {
+            return "飞行中 · 已缓存 \(flightPackService.cachedPhotoCount + flightPackService.cachedVideoCount) 项"
+        }
+        if flightPackService.hasPack {
+            return "已就绪 · \(flightPackService.cachedPhotoCount) 张照片（\(Formatters.formatBytes(flightPackService.totalCachedBytes))）"
+        }
+        return "离线打包，无网环境零流量整理"
     }
 
     private func iconBadge(systemName: String, color: Color) -> some View {

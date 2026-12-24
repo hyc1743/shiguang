@@ -11,6 +11,7 @@ struct PhotoDetailSheet: View {
     @EnvironmentObject private var statsStore: StatsStore
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var flightPackService: FlightPackService
     @Environment(\.dismiss) private var dismiss
 
     @State private var metadata: PhotoMetadata? = nil
@@ -122,6 +123,7 @@ struct PhotoDetailSheet: View {
                 .environmentObject(statsStore)
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
+                .environmentObject(flightPackService)
         }
         .sheet(isPresented: $showAlbumPicker) {
             AlbumPickerSheet(assetIDs: [item.id]) { albumTitle in
@@ -252,9 +254,13 @@ struct PhotoDetailSheet: View {
                 if hasAnyExifChip {
                     exifChipRow
                 } else if !isLoadingMetadata && !item.isVideo {
-                    Text(settingsStore.featureFlags.dataSaverMode ? "省流量模式下跳过云端 EXIF 下载" : "暂无光圈、快门等相机拍摄参数")
-                        .font(.system(size: 12.5))
-                        .foregroundColor(DesignTokens.textTertiary)
+                    Text(
+                        flightPackService.isFlightModeActive
+                            ? "飞行模式未离线相机拍摄参数"
+                            : (settingsStore.featureFlags.dataSaverMode ? "省流量模式下跳过云端 EXIF 下载" : "暂无光圈、快门等相机拍摄参数")
+                    )
+                    .font(.system(size: 12.5))
+                    .foregroundColor(DesignTokens.textTertiary)
                 }
 
                 Rectangle()
@@ -276,7 +282,14 @@ struct PhotoDetailSheet: View {
                         value: fileSizeDisplayText
                     )
 
-                    if settingsStore.featureFlags.showICloudBadge, let cloudOnly = isInCloudOnly {
+                    if flightPackService.isFlightModeActive && flightPackService.containsEntry(id: item.id) {
+                        infoRow(
+                            label: "存储位置",
+                            value: "飞行包离线",
+                            valueColor: DesignTokens.accentBlue,
+                            valueIcon: "airplane"
+                        )
+                    } else if settingsStore.featureFlags.showICloudBadge, let cloudOnly = isInCloudOnly {
                         infoRow(
                             label: "存储位置",
                             value: cloudOnly ? "iCloud 云端" : "本地可用",
@@ -389,6 +402,9 @@ struct PhotoDetailSheet: View {
         if let meta = metadata, meta.fileSizeBytes > 0 {
             return meta.fileSizeText
         }
+        if let cachedBytes = flightPackService.cachedOriginalBytes(for: item.id), cachedBytes > 0 {
+            return Formatters.formatBytes(cachedBytes)
+        }
         if item.estimatedBytes > 0 {
             return Formatters.formatBytes(item.estimatedBytes)
         }
@@ -433,99 +449,103 @@ struct PhotoDetailSheet: View {
                 .foregroundColor(DesignTokens.textSecondary)
 
             if let coordinate = activeCoordinate {
-                VStack(alignment: .leading, spacing: 12) {
-                    ZStack(alignment: .bottomTrailing) {
-                        Map(
-                            coordinateRegion: $region,
-                            interactionModes: [.zoom],
-                            annotationItems: pins
-                        ) { pin in
-                            MapAnnotation(coordinate: pin.coordinate) {
-                                ZStack {
-                                    Circle()
-                                        .fill(Color(hex: 0x34D158).opacity(0.32))
-                                        .frame(width: 36, height: 36)
-                                        .blur(radius: 5)
+                if flightPackService.isFlightModeActive {
+                    offlineLocationCard(coordinate: coordinate)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ZStack(alignment: .bottomTrailing) {
+                            Map(
+                                coordinateRegion: $region,
+                                interactionModes: [.zoom],
+                                annotationItems: pins
+                            ) { pin in
+                                MapAnnotation(coordinate: pin.coordinate) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(Color(hex: 0x34D158).opacity(0.32))
+                                            .frame(width: 36, height: 36)
+                                            .blur(radius: 5)
 
-                                    Circle()
-                                        .fill(Color(hex: 0x34D158).opacity(0.22))
-                                        .frame(width: 24, height: 24)
+                                        Circle()
+                                            .fill(Color(hex: 0x34D158).opacity(0.22))
+                                            .frame(width: 24, height: 24)
 
-                                    Circle()
-                                        .fill(Color(hex: 0x34D158))
-                                        .frame(width: 14, height: 14)
-                                        .overlay(
-                                            Circle()
-                                                .stroke(Color.white, lineWidth: 2)
-                                        )
-                                        .shadow(color: Color(hex: 0x34D158).opacity(0.85), radius: 8)
+                                        Circle()
+                                            .fill(Color(hex: 0x34D158))
+                                            .frame(width: 14, height: 14)
+                                            .overlay(
+                                                Circle()
+                                                    .stroke(Color.white, lineWidth: 2)
+                                            )
+                                            .shadow(color: Color(hex: 0x34D158).opacity(0.85), radius: 8)
+                                    }
                                 }
                             }
-                        }
-                        .frame(height: 210)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
-                        )
+                            .frame(height: 210)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                            )
 
-                        if let altitude = activeAltitudeMeters {
-                            HStack(spacing: 4) {
-                                Image(systemName: "mountain.2.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(Color(hex: 0x34D158))
-                                Text("海拔 \(Int(altitude.rounded())) m")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .monospacedDigit()
-                                    .foregroundColor(.white)
+                            if let altitude = activeAltitudeMeters {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "mountain.2.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(Color(hex: 0x34D158))
+                                    Text("海拔 \(Int(altitude.rounded())) m")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .monospacedDigit()
+                                        .foregroundColor(.white)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .glassCapsule()
+                                .padding(10)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .glassCapsule()
-                            .padding(10)
                         }
-                    }
 
-                    // Landmark (left) & Region (right)
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        if let resolved = resolvedLocation {
-                            Text(resolved.landmarkText ?? resolved.shortText)
-                                .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundColor(DesignTokens.textPrimary)
-                                .lineLimit(1)
-
-                            Spacer(minLength: 6)
-
-                            if let regionText = resolved.regionText,
-                               regionText != (resolved.landmarkText ?? resolved.shortText) {
-                                Text(regionText)
-                                    .font(.system(size: 12.5))
-                                    .foregroundColor(DesignTokens.textSecondary)
+                        // Landmark (left) & Region (right)
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            if let resolved = resolvedLocation {
+                                Text(resolved.landmarkText ?? resolved.shortText)
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundColor(DesignTokens.textPrimary)
                                     .lineLimit(1)
-                                    .truncationMode(.head)
-                            }
-                        } else if isResolvingLocation {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .scaleEffect(0.75)
-                                    .tint(DesignTokens.textSecondary)
-                                Text("正在解析位置名称...")
-                                    .font(.system(size: 13))
+
+                                Spacer(minLength: 6)
+
+                                if let regionText = resolved.regionText,
+                                   regionText != (resolved.landmarkText ?? resolved.shortText) {
+                                    Text(regionText)
+                                        .font(.system(size: 12.5))
+                                        .foregroundColor(DesignTokens.textSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.head)
+                                }
+                            } else if isResolvingLocation {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .scaleEffect(0.75)
+                                        .tint(DesignTokens.textSecondary)
+                                    Text("正在解析位置名称...")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(DesignTokens.textSecondary)
+                                }
+                                Spacer()
+                            } else {
+                                Text(formatCoordinate(coordinate))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .monospacedDigit()
                                     .foregroundColor(DesignTokens.textSecondary)
+                                Spacer()
                             }
-                            Spacer()
-                        } else {
-                            Text(formatCoordinate(coordinate))
-                                .font(.system(size: 13, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundColor(DesignTokens.textSecondary)
-                            Spacer()
                         }
+                        .padding(.horizontal, 2)
                     }
-                    .padding(.horizontal, 2)
+                    .padding(12)
+                    .shiguangCard(cornerRadius: 20, fill: Color(hex: 0x17171F))
                 }
-                .padding(12)
-                .shiguangCard(cornerRadius: 20, fill: Color(hex: 0x17171F))
             } else if isLoadingMetadata {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -552,6 +572,108 @@ struct PhotoDetailSheet: View {
                 .shiguangCard(cornerRadius: 18, fill: Color(hex: 0x17171F))
             }
         }
+    }
+
+    private func offlineLocationCard(coordinate: CLLocationCoordinate2D) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: "airplane")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(DesignTokens.accentBlue)
+                    Text("飞行模式离线显示")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(DesignTokens.accentBlue.opacity(0.2)))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(DesignTokens.accentBlue.opacity(0.4), lineWidth: 0.7)
+                )
+
+                Spacer()
+
+                if let altitude = activeAltitudeMeters {
+                    HStack(spacing: 4) {
+                        Image(systemName: "mountain.2.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(Color(hex: 0x34D158))
+                        Text("海拔 \(Int(altitude.rounded())) m")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .glassCapsule()
+                }
+            }
+
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(Color(hex: 0x34D158).opacity(0.18))
+                        .frame(width: 44, height: 44)
+                    Circle()
+                        .fill(Color(hex: 0x34D158))
+                        .frame(width: 14, height: 14)
+                        .overlay(
+                            Circle()
+                                .stroke(Color.white, lineWidth: 2)
+                        )
+                        .shadow(color: Color(hex: 0x34D158).opacity(0.75), radius: 6)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(resolvedLocation?.landmarkText ?? resolvedLocation?.shortText ?? "离线记录坐标")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundColor(DesignTokens.textPrimary)
+                        .lineLimit(1)
+
+                    if let regionText = resolvedLocation?.regionText,
+                       regionText != (resolvedLocation?.landmarkText ?? resolvedLocation?.shortText) {
+                        Text(regionText)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(DesignTokens.textSecondary)
+                            .lineLimit(1)
+                    } else if let shortText = resolvedLocation?.shortText,
+                              resolvedLocation?.landmarkText != nil,
+                              shortText != resolvedLocation?.landmarkText {
+                        Text(shortText)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(DesignTokens.textSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Text(formatCoordinate(coordinate))
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(DesignTokens.textTertiary)
+                }
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(hex: 0x161E2E),
+                            Color(hex: 0x15151E)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(DesignTokens.accentBlue.opacity(0.26), lineWidth: 0.85)
+        )
     }
 
     private var bottomPinnedBar: some View {
@@ -663,16 +785,30 @@ struct PhotoDetailSheet: View {
     }
 
     private func loadDetails() async {
-        isLoadingMetadata = true
-        resolvedLocation = nil
+        let cachedMeta = flightPackService.cachedMetadata(for: item.id)
+        let cachedLoc = flightPackService.cachedLocation(for: item.id)
+        let isOfflineFlight = flightPackService.isFlightModeActive
 
-        if settingsStore.featureFlags.showICloudBadge {
+        if let cachedMeta = cachedMeta {
+            metadata = cachedMeta
+            isLoadingMetadata = false
+        } else {
+            isLoadingMetadata = true
+        }
+        resolvedLocation = cachedLoc
+
+        if isOfflineFlight && flightPackService.containsEntry(id: item.id) {
+            isInCloudOnly = false
+        } else if settingsStore.featureFlags.showICloudBadge {
             isInCloudOnly = photoService.isAssetInCloudOnly(item.asset)
         } else {
             isInCloudOnly = nil
         }
 
         let initialLocation: CLLocation? = {
+            if let metaCoord = validCoordinate(cachedMeta?.coordinate) {
+                return CLLocation(latitude: metaCoord.latitude, longitude: metaCoord.longitude)
+            }
             guard let loc = item.asset.location, CLLocationCoordinate2DIsValid(loc.coordinate) else {
                 return nil
             }
@@ -684,39 +820,44 @@ struct PhotoDetailSheet: View {
                 span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012)
             )
             pins = [LocationPin(coordinate: initialLocation.coordinate)]
-            isResolvingLocation = true
+            isResolvingLocation = (cachedLoc == nil && !isOfflineFlight)
         } else {
             pins = []
             isResolvingLocation = false
         }
 
-        let allowNetwork = !settingsStore.featureFlags.dataSaverMode
+        // In Flight Mode, never trigger network metadata downloads or CLGeocoder lookups.
+        let allowNetwork = !settingsStore.featureFlags.dataSaverMode && !isOfflineFlight
 
         await withTaskGroup(of: Void.self) { group in
-            group.addTask { @MainActor in
-                let loaded = await photoService.loadMetadata(for: item, allowNetwork: allowNetwork)
-                guard !Task.isCancelled else { return }
-
-                metadata = loaded
-                isLoadingMetadata = false
-
-                if initialLocation == nil, let coordinate = validCoordinate(loaded.coordinate) {
-                    region = MKCoordinateRegion(
-                        center: coordinate,
-                        span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012)
-                    )
-                    pins = [LocationPin(coordinate: coordinate)]
-
-                    isResolvingLocation = true
-                    let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-                    let resolved = await LocationGeocoderService.shared.resolve(location: location)
+            if cachedMeta == nil {
+                group.addTask { @MainActor in
+                    let loaded = await photoService.loadMetadata(for: item, allowNetwork: allowNetwork)
                     guard !Task.isCancelled else { return }
-                    resolvedLocation = resolved
-                    isResolvingLocation = false
+
+                    metadata = loaded
+                    isLoadingMetadata = false
+
+                    if initialLocation == nil, let coordinate = validCoordinate(loaded.coordinate) {
+                        region = MKCoordinateRegion(
+                            center: coordinate,
+                            span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012)
+                        )
+                        pins = [LocationPin(coordinate: coordinate)]
+
+                        if !isOfflineFlight && resolvedLocation == nil {
+                            isResolvingLocation = true
+                            let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+                            let resolved = await LocationGeocoderService.shared.resolve(location: location)
+                            guard !Task.isCancelled else { return }
+                            resolvedLocation = resolved
+                            isResolvingLocation = false
+                        }
+                    }
                 }
             }
 
-            if let initialLocation = initialLocation {
+            if !isOfflineFlight && cachedLoc == nil, let initialLocation = initialLocation {
                 group.addTask { @MainActor in
                     let resolved = await LocationGeocoderService.shared.resolve(location: initialLocation)
                     guard !Task.isCancelled else { return }

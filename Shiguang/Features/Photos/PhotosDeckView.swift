@@ -11,12 +11,14 @@ struct PhotosDeckView: View {
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var resumeStore: ResumeSessionStore
+    @EnvironmentObject private var flightPackService: FlightPackService
 
     let isActiveTab: Bool
     let isSuspendedByModal: Bool
     let onImmersionChanged: (Bool) -> Void
     let onOpenBatchSize: () -> Void
     let onOpenTrashSummary: (String) -> Void
+    let onOpenFlightMode: (() -> Void)?
 
     @State private var selectedCategory: MediaCategory = .photos
     @State private var batch: [MediaItem] = []
@@ -98,13 +100,15 @@ struct PhotosDeckView: View {
         isSuspendedByModal: Bool = false,
         onImmersionChanged: @escaping (Bool) -> Void,
         onOpenBatchSize: @escaping () -> Void,
-        onOpenTrashSummary: @escaping (String) -> Void
+        onOpenTrashSummary: @escaping (String) -> Void,
+        onOpenFlightMode: (() -> Void)? = nil
     ) {
         self.isActiveTab = isActiveTab
         self.isSuspendedByModal = isSuspendedByModal
         self.onImmersionChanged = onImmersionChanged
         self.onOpenBatchSize = onOpenBatchSize
         self.onOpenTrashSummary = onOpenTrashSummary
+        self.onOpenFlightMode = onOpenFlightMode
     }
 
     private var isLivePlaybackAllowed: Bool {
@@ -157,14 +161,21 @@ struct PhotosDeckView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
-                if photoService.authorizationState == .limited && showLimitedBanner && !isImmersionActive {
+                if flightPackService.isFlightModeActive && !isImmersionActive {
+                    flightModeStatusPill
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                        .transition(.opacity)
+                }
+
+                if !flightPackService.isFlightModeActive && photoService.authorizationState == .limited && showLimitedBanner && !isImmersionActive {
                     limitedLibraryBanner
                         .padding(.horizontal, 16)
                         .padding(.bottom, 8)
                         .transition(.opacity)
                 }
 
-                if hasActiveScopeOrSort && !isImmersionActive {
+                if !flightPackService.isFlightModeActive && hasActiveScopeOrSort && !isImmersionActive {
                     activeScopeChip
                         .padding(.horizontal, 16)
                         .padding(.bottom, 8)
@@ -223,13 +234,42 @@ struct PhotosDeckView: View {
         }
         .task {
             if !hasLoadedInitialBatch && photoService.authorizationState.canReadAssets {
-                if settingsStore.featureFlags.resumeProgressEnabled && !hasAttemptedSessionRestore {
+                if !flightPackService.isFlightModeActive && settingsStore.featureFlags.resumeProgressEnabled && !hasAttemptedSessionRestore {
                     hasAttemptedSessionRestore = true
                     if tryRestorePersistedSession() {
                         return
                     }
                 }
                 drawNewBatch(category: selectedCategory)
+            }
+        }
+        .onChange(of: flightPackService.isFlightModeActive) { isActive in
+            liveStopSignal = UUID()
+            stopAllCaching()
+            autoAdvanceTask?.cancel()
+            completionTask?.cancel()
+            batchLoadTask?.cancel()
+            if !isActive && settingsStore.featureFlags.resumeProgressEnabled && tryRestorePersistedSession() {
+                return
+            }
+            drawNewBatch(category: selectedCategory)
+        }
+        .onChange(of: flightPackService.isPacking) { packing in
+            if !packing && flightPackService.isFlightModeActive {
+                let hasStaleItems = batch.contains { !flightPackService.containsEntry(id: $0.id) }
+                let offlineCount = flightPackService.cachedPhotoCount
+                if hasStaleItems || (batch.isEmpty && offlineCount > 0) {
+                    drawNewBatch(category: selectedCategory)
+                }
+            }
+        }
+        .onChange(of: isSuspendedByModal) { suspended in
+            if !suspended && flightPackService.isFlightModeActive && !flightPackService.isPacking {
+                let hasStaleItems = batch.contains { !flightPackService.containsEntry(id: $0.id) }
+                let offlineCount = flightPackService.cachedPhotoCount
+                if hasStaleItems || (batch.isEmpty && offlineCount > 0) {
+                    drawNewBatch(category: selectedCategory)
+                }
             }
         }
         .onChange(of: isLivePlaybackAllowed) { allowed in
@@ -301,6 +341,7 @@ struct PhotosDeckView: View {
                 .environmentObject(statsStore)
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
+                .environmentObject(flightPackService)
         }
         .sheet(item: $sharePayload) { payload in
             ShareSheet(items: payload.items)
@@ -318,6 +359,7 @@ struct PhotosDeckView: View {
             )
             .environmentObject(photoService)
             .environmentObject(settingsStore)
+            .environmentObject(flightPackService)
         }
         .sheet(item: $albumPickerTarget) { target in
             AlbumPickerSheet(assetIDs: target.assetIDs) { albumTitle in
@@ -325,6 +367,7 @@ struct PhotosDeckView: View {
             }
             .environmentObject(settingsStore)
             .environmentObject(photoService)
+            .environmentObject(flightPackService)
         }
     }
 
@@ -383,32 +426,35 @@ struct PhotosDeckView: View {
                         drawNewBatch(category: category)
                     },
                     onOpenBatchSize: onOpenBatchSize,
-                    onOpenScopeFilter: {
+                    onOpenScopeFilter: flightPackService.isFlightModeActive ? nil : {
                         HapticService.selection(enabled: settingsStore.hapticsEnabled)
                         showScopeSheet = true
-                    }
+                    },
+                    onOpenFlightMode: settingsStore.featureFlags.flightModeEnabled ? onOpenFlightMode : nil
                 )
 
-                Button {
-                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
-                    showScopeSheet = true
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "line.3.horizontal.decrease")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(hasActiveScopeOrSort ? DesignTokens.accentBlue : DesignTokens.textPrimary)
-                            .glassCircle(size: 34)
+                if !flightPackService.isFlightModeActive {
+                    Button {
+                        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                        showScopeSheet = true
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "line.3.horizontal.decrease")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(hasActiveScopeOrSort ? DesignTokens.accentBlue : DesignTokens.textPrimary)
+                                .glassCircle(size: 34)
 
-                        if hasActiveScopeOrSort {
-                            Circle()
-                                .fill(DesignTokens.accentBlue)
-                                .frame(width: 7, height: 7)
-                                .offset(x: -2, y: 2)
+                            if hasActiveScopeOrSort {
+                                Circle()
+                                    .fill(DesignTokens.accentBlue)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: -2, y: 2)
+                            }
                         }
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("筛选与排序")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("筛选与排序")
             }
 
             // Center progress bar + compact index.
@@ -491,6 +537,37 @@ struct PhotosDeckView: View {
                 .accessibilityLabel("分享当前照片")
             }
         }
+    }
+
+    private var flightModeStatusPill: some View {
+        Button {
+            HapticService.selection(enabled: settingsStore.hapticsEnabled)
+            onOpenFlightMode?()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "airplane")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(DesignTokens.accentBlue)
+                Text("飞行模式")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(DesignTokens.textPrimary)
+                Text("· 离线 \(flightPackService.cachedPhotoCount) 张")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundColor(DesignTokens.textSecondary)
+                Spacer(minLength: 4)
+                Text("管理")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(DesignTokens.accentBlue)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(DesignTokens.textTertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .glassCapsule()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("飞行模式已开启，管理离线飞行包")
     }
 
     private var activeScopeChip: some View {
@@ -597,7 +674,7 @@ struct PhotosDeckView: View {
                         showFileSizeBadge: settingsStore.featureFlags.showFileSizeBadge,
                         dataSaverMode: settingsStore.featureFlags.dataSaverMode,
                         showQuickAlbumArchive: settingsStore.featureFlags.quickAlbumArchiveEnabled,
-                        showLiveToStillAction: settingsStore.featureFlags.liveToStillEnabled,
+                        showLiveToStillAction: settingsStore.featureFlags.liveToStillEnabled && !flightPackService.isFlightModeActive,
                         convertingLiveToStillID: convertingLiveToStillID,
                         heartBurstTrigger: heartBurstTrigger,
                         hapticsEnabled: settingsStore.hapticsEnabled,
@@ -635,6 +712,9 @@ struct PhotosDeckView: View {
                         },
                         onLivePhotoUnavailable: { blockedByDataSaver in
                             showToast(blockedByDataSaver ? "省流量模式下跳过云端实况" : "实况视频暂时无法加载")
+                        },
+                        onFlightLiveUnavailable: {
+                            showToast("飞行模式未离线动态")
                         }
                     )
                     .padding(.bottom, 6)
@@ -781,53 +861,94 @@ struct PhotosDeckView: View {
     }
 
     private var emptyCategoryCard: some View {
-        VStack(spacing: 18) {
+        let isFlightEmpty = flightPackService.isFlightModeActive
+
+        return VStack(spacing: 18) {
             ZStack {
                 Circle()
                     .fill(DesignTokens.glassFill)
                     .frame(width: 72, height: 72)
-                Image(systemName: selectedCategory.sfSymbol)
+                Image(systemName: isFlightEmpty ? "airplane" : selectedCategory.sfSymbol)
                     .font(.system(size: 30, weight: .medium))
-                    .foregroundColor(DesignTokens.textSecondary)
+                    .foregroundColor(isFlightEmpty ? DesignTokens.accentBlue : DesignTokens.textSecondary)
             }
 
             VStack(spacing: 6) {
-                Text("暂无\(selectedCategory.displayName)")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(DesignTokens.textPrimary)
-                Text("当前分类下没有找到可整理的内容，可切换分类或重新加载。")
-                    .font(.system(size: 13.5, weight: .regular))
-                    .foregroundColor(DesignTokens.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
+                Text(
+                    isFlightEmpty
+                        ? (selectedCategory == .photos ? "飞行包内暂无照片" : "飞行包内暂无\(selectedCategory.displayName)")
+                        : "暂无\(selectedCategory.displayName)"
+                )
+                .font(.system(size: 20, weight: .bold))
+                .foregroundColor(DesignTokens.textPrimary)
+
+                Text(
+                    isFlightEmpty
+                        ? "飞行模式仅展示已离线缓存的照片，点此准备或切换回全部离线照片。"
+                        : "当前分类下没有找到可整理的内容，可切换分类或重新加载。"
+                )
+                .font(.system(size: 13.5, weight: .regular))
+                .foregroundColor(DesignTokens.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
             }
 
             VStack(spacing: 10) {
-                Button {
-                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
-                    drawNewBatch(category: selectedCategory)
-                } label: {
-                    Text("重新加载")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 28)
-                        .padding(.vertical, 12)
-                        .background(
-                            Capsule()
-                                .fill(DesignTokens.accentIndigo)
-                        )
-                }
-                .buttonStyle(.plain)
-
-                if photoService.authorizationState == .limited {
+                if isFlightEmpty {
                     Button {
-                        presentLimitedLibraryPicker()
+                        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                        onOpenFlightMode?()
                     } label: {
-                        Text("管理可访问照片")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(DesignTokens.accentBlue)
+                        Text("飞行包内暂无照片，点此准备")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 12)
+                            .background(
+                                Capsule()
+                                    .fill(DesignTokens.accentIndigo)
+                            )
                     }
                     .buttonStyle(.plain)
+
+                    if selectedCategory != .photos {
+                        Button {
+                            selectedCategory = .photos
+                            drawNewBatch(category: .photos)
+                        } label: {
+                            Text("查看全部离线照片")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(DesignTokens.accentBlue)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Button {
+                        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                        drawNewBatch(category: selectedCategory)
+                    } label: {
+                        Text("重新加载")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 12)
+                            .background(
+                                Capsule()
+                                    .fill(DesignTokens.accentIndigo)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    if photoService.authorizationState == .limited {
+                        Button {
+                            presentLimitedLibraryPicker()
+                        } label: {
+                            Text("管理可访问照片")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(DesignTokens.accentBlue)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
         }
@@ -878,7 +999,7 @@ struct PhotosDeckView: View {
                 .offset(y: immersionDismissOffset)
                 .ignoresSafeArea()
             } else if immersionLoadFailed {
-                let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode && !immersionAllowOneTimeNetwork
+                let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode && !immersionAllowOneTimeNetwork && !flightPackService.isFlightModeActive
                 VStack(spacing: 14) {
                     Image(systemName: blockedByDataSaver ? "icloud.and.arrow.down" : "icloud.slash")
                         .font(.system(size: 40, weight: .light))
@@ -952,6 +1073,20 @@ struct PhotosDeckView: View {
         batchLoadGeneration &+= 1
         let generation = batchLoadGeneration
         isLoadingBatch = true
+
+        if flightPackService.isFlightModeActive {
+            var offlineItems = flightPackService.photoItems(in: photoService, excluding: trashStore.idSet)
+            if settingsStore.featureFlags.excludeFavorites {
+                offlineItems = offlineItems.filter { !$0.isFavorite }
+            }
+            if category != .photos {
+                offlineItems = offlineItems.filter {
+                    $0.category == category || (category == .livePhotos && $0.isLivePhoto)
+                }
+            }
+            applyNewBatch(offlineItems, autoAdvance: autoAdvance)
+            return
+        }
 
         let batchSize = settingsStore.photoBatchSize
         let scope = settingsStore.photoReviewScope
@@ -1030,7 +1165,7 @@ struct PhotosDeckView: View {
             if autoAdvance {
                 showToast("已自动抽取下一组")
             }
-        } else {
+        } else if !flightPackService.isFlightModeActive {
             resumeStore.clearPhotoSession()
         }
     }
@@ -1108,6 +1243,7 @@ struct PhotosDeckView: View {
     }
 
     private func persistSessionIfNeeded() {
+        guard !flightPackService.isFlightModeActive else { return }
         guard settingsStore.featureFlags.resumeProgressEnabled else {
             resumeStore.clearPhotoSession()
             return
@@ -1139,13 +1275,15 @@ struct PhotosDeckView: View {
             completionTask?.cancel()
             autoAdvanceTask?.cancel()
             if isBatchCompleted {
-                resumeStore.clearPhotoSession()
-                if settingsStore.featureFlags.continuousReviewMode {
+                if !flightPackService.isFlightModeActive {
+                    resumeStore.clearPhotoSession()
+                }
+                if settingsStore.featureFlags.continuousReviewMode && !flightPackService.isFlightModeActive {
                     autoAdvanceTask = Task {
                         try? await Task.sleep(nanoseconds: 250_000_000)
                         guard !Task.isCancelled else { return }
                         await MainActor.run {
-                            if isActiveTab && isBatchCompleted && settingsStore.featureFlags.continuousReviewMode {
+                            if isActiveTab && isBatchCompleted && settingsStore.featureFlags.continuousReviewMode && !flightPackService.isFlightModeActive {
                                 drawNewBatch(category: selectedCategory, autoAdvance: true)
                             }
                         }
@@ -1177,16 +1315,17 @@ struct PhotosDeckView: View {
             seenStore.markSeen(item.id)
         }
 
-        if let cachedColors = dominantColorCache[item.id] {
+        if let cachedColors = dominantColorCache[item.id] ?? flightPackService.cachedDominantColors(for: item.id) {
             ambientColors = cachedColors
         }
 
-        if item.estimatedBytes == 0 {
+        if item.estimatedBytes == 0 && !flightPackService.isFlightModeActive {
             estimateAndStoreSize(for: item)
         }
     }
 
     private func handleLibraryRevisionChanged() {
+        guard !flightPackService.isFlightModeActive else { return }
         guard hasLoadedInitialBatch else {
             if photoService.authorizationState.canReadAssets {
                 drawNewBatch(category: selectedCategory)
@@ -1263,7 +1402,8 @@ struct PhotosDeckView: View {
         guard id == currentItem?.id else { return }
         activePreviewImage = image
 
-        if let cached = dominantColorCache[id] {
+        if let cached = dominantColorCache[id] ?? flightPackService.cachedDominantColors(for: id) {
+            dominantColorCache[id] = cached
             ambientColors = cached
             return
         }
@@ -1298,6 +1438,11 @@ struct PhotosDeckView: View {
     }
 
     private func updateCachingWindow() {
+        guard !flightPackService.isFlightModeActive else {
+            stopAllCaching()
+            return
+        }
+
         let screenSize = UIScreen.main.bounds.size
         let scale = UIScreen.main.scale
         let targetSize = CGSize(
@@ -1403,7 +1548,7 @@ struct PhotosDeckView: View {
     }
 
     private func convertLiveToStill(item: MediaItem) {
-        guard convertingLiveToStillID == nil, item.isLivePhoto else { return }
+        guard !flightPackService.isFlightModeActive, convertingLiveToStillID == nil, item.isLivePhoto else { return }
         convertingLiveToStillID = item.id
         HapticService.selection(enabled: settingsStore.hapticsEnabled)
         showToast("正在安全转为静态…")
@@ -1473,6 +1618,15 @@ struct PhotosDeckView: View {
         HapticService.selection(enabled: settingsStore.hapticsEnabled)
 
         Task {
+            if flightPackService.isFlightModeActive || flightPackService.containsEntry(id: item.id),
+               let localImage = await flightPackService.loadLocalImage(for: item.id) {
+                await MainActor.run {
+                    isPreparingShare = false
+                    sharePayload = SharePayload(items: [localImage])
+                }
+                return
+            }
+
             let items = await photoService.requestShareItems(for: item.asset)
             await MainActor.run {
                 isPreparingShare = false
@@ -1516,13 +1670,21 @@ struct PhotosDeckView: View {
     }
 
     private func loadHighResolutionImmersionImage(for item: MediaItem) async {
+        if flightPackService.isFlightModeActive || flightPackService.containsEntry(id: item.id),
+           let localImage = await flightPackService.loadLocalImage(for: item.id) {
+            guard !Task.isCancelled, immersionItem?.id == item.id else { return }
+            immersionImage = localImage
+            immersionLoadFailed = false
+            return
+        }
+
         let screen = UIScreen.main.bounds.size
         let scale = UIScreen.main.scale
         let target = CGSize(
             width: min(max(screen.width * scale * 2.0, 1600), 2800),
             height: min(max(screen.height * scale * 2.0, 1600), 2800)
         )
-        let allowNetwork = !settingsStore.featureFlags.dataSaverMode || immersionAllowOneTimeNetwork
+        let allowNetwork = !flightPackService.isFlightModeActive && (!settingsStore.featureFlags.dataSaverMode || immersionAllowOneTimeNetwork)
         let highRes = await photoService.requestImage(
             for: item.asset,
             targetSize: target,
