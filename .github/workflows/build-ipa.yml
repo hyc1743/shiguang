@@ -97,23 +97,10 @@ jobs:
             TAG="v${VERSION}"
           fi
           IPA_NAME="Shiguang-${TAG}.ipa"
-          NOWIDGET_IPA_NAME="Shiguang-${TAG}-NoWidget.ipa"
           (cd build && zip -qry "${IPA_NAME}" Payload)
           (cd build && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
 
-          # Companion single-bundle-ID IPA for restricted free-Apple-ID signers
-          rm -rf build/Payload-NoWidget
-          cp -R build/Payload build/Payload-NoWidget
-          rm -rf build/Payload-NoWidget/Shiguang.app/PlugIns
-          (
-            cd build && \
-            rm -rf Payload-tmp && mv Payload Payload-tmp && mv Payload-NoWidget Payload && \
-            zip -qry "${NOWIDGET_IPA_NAME}" Payload && \
-            shasum -a 256 "${NOWIDGET_IPA_NAME}" > "${NOWIDGET_IPA_NAME}.sha256" && \
-            mv Payload Payload-NoWidget && mv Payload-tmp Payload
-          )
-
-          echo "=== Verifying IPA bundles ==="
+          echo "=== Verifying IPA bundle ==="
           test -f "build/Payload/Shiguang.app/Shiguang"
           test -f "build/Payload/Shiguang.app/Info.plist"
           test -f "build/Payload/Shiguang.app/Assets.car"
@@ -126,11 +113,9 @@ jobs:
           unzip -l "build/${IPA_NAME}"
           echo "IPA_PATH=build/${IPA_NAME}" >> "$GITHUB_ENV"
           echo "SHA_PATH=build/${IPA_NAME}.sha256" >> "$GITHUB_ENV"
-          echo "NOWIDGET_IPA_PATH=build/${NOWIDGET_IPA_NAME}" >> "$GITHUB_ENV"
-          echo "NOWIDGET_SHA_PATH=build/${NOWIDGET_IPA_NAME}.sha256" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
-          ls -lh build/${IPA_NAME} build/${NOWIDGET_IPA_NAME}
-          cat build/${IPA_NAME}.sha256 build/${NOWIDGET_IPA_NAME}.sha256
+          ls -lh build/${IPA_NAME}
+          cat build/${IPA_NAME}.sha256
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
@@ -139,8 +124,6 @@ jobs:
           path: |
             ${{ env.IPA_PATH }}
             ${{ env.SHA_PATH }}
-            ${{ env.NOWIDGET_IPA_PATH }}
-            ${{ env.NOWIDGET_SHA_PATH }}
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
@@ -150,13 +133,12 @@ jobs:
           name: "拾光 Shiguang ${{ env.RELEASE_TAG }}"
           generate_release_notes: false
           body: |
-            ## 拾光 Shiguang ${{ env.RELEASE_TAG }}（未签名 IPA，供自签安装）
+            ## 拾光 Shiguang ${{ env.RELEASE_TAG }}（全功能未签名 IPA，供自签安装）
 
             一款原生、简洁、零内购、纯本地运行的 iOS 照片整理与回忆应用，全面解决市面上相册清理类 App 的核心痛点；**所有高级功能均可按需自由开关**，默认保持极简清爽体验。
 
-            ### 安装包说明（二选一）
-            - **`Shiguang-${{ env.RELEASE_TAG }}.ipa`**（完整版，含「那年今日」桌面小组件 Extension，推荐 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore）
-            - **`Shiguang-${{ env.RELEASE_TAG }}-NoWidget.ipa`**（精简版，单 Bundle ID 不含小组件，适合仅剩 1 个 App ID 或不支持 App Extension 的签名工具）
+            ### 安装说明
+            - 下载 **`Shiguang-${{ env.RELEASE_TAG }}.ipa`**（全功能版，含「那年今日」桌面小组件），使用 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore 等工具自签安装。
             - 系统要求：**iOS 16.0 及以上**（`arm64`）。所有处理均在本地完成，无广告、无订阅、无联网上传。
 
             ### 核心与新增能力（均可自由开关）
@@ -180,5 +162,3 @@ jobs:
           files: |
             ${{ env.IPA_PATH }}
             ${{ env.SHA_PATH }}
-            ${{ env.NOWIDGET_IPA_PATH }}
-            ${{ env.NOWIDGET_SHA_PATH }}

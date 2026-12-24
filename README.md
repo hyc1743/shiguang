@@ -6,10 +6,9 @@
 
 ## 下载与自签安装
 
-前往 GitHub [Releases](../../releases) 下载对应 `.ipa` 安装包：
+前往 GitHub [Releases](../../releases) 下载全功能未签名安装包：
 
-- **`Shiguang-v2.2.0.ipa`**（完整版）：包含「那年今日」桌面小组件（Widget Extension），推荐 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore 使用。
-- **`Shiguang-v2.2.0-NoWidget.ipa`**（精简版）：单 Bundle ID（移除 Widget Extension），适合仅剩 1 个免费 App ID 或不支持扩展签名的工具。
+- **`Shiguang-v2.2.0.ipa`**（全功能版，含「那年今日」桌面小组件 Extension，使用 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore 等工具自签安装）。
 - 系统要求：**iOS 16.0 及以上**（`arm64`）。
 
 ## 核心功能（全部模块可自由开关）
