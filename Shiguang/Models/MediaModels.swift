@@ -92,8 +92,367 @@ enum BatchSizeOption: Int, CaseIterable, Identifiable {
     case thirty = 30
     case fifty = 50
     case hundred = 100
+    case twoHundred = 200
+    case fiveHundred = 500
 
     var id: Int { rawValue }
+}
+
+// MARK: - v2 Feature Flags & Scopes
+
+struct FeatureFlags: Codable, Equatable {
+    var excludeFavorites: Bool = false
+    var excludeAlbumOrganized: Bool = false
+    var dataSaverMode: Bool = false
+    var showICloudBadge: Bool = true
+    var showFileSizeBadge: Bool = true
+    var quickAlbumArchiveEnabled: Bool = true
+    var liveToStillEnabled: Bool = true
+    var similarCleanupEnabled: Bool = true
+    var blurDetectionEnabled: Bool = true
+    var onThisDayReminderEnabled: Bool = false
+    var continuousReviewMode: Bool = false
+    var resumeProgressEnabled: Bool = true
+    var onThisDayWidgetEnabled: Bool = true
+
+    init(
+        excludeFavorites: Bool = false,
+        excludeAlbumOrganized: Bool = false,
+        dataSaverMode: Bool = false,
+        showICloudBadge: Bool = true,
+        showFileSizeBadge: Bool = true,
+        quickAlbumArchiveEnabled: Bool = true,
+        liveToStillEnabled: Bool = true,
+        similarCleanupEnabled: Bool = true,
+        blurDetectionEnabled: Bool = true,
+        onThisDayReminderEnabled: Bool = false,
+        continuousReviewMode: Bool = false,
+        resumeProgressEnabled: Bool = true,
+        onThisDayWidgetEnabled: Bool = true
+    ) {
+        self.excludeFavorites = excludeFavorites
+        self.excludeAlbumOrganized = excludeAlbumOrganized
+        self.dataSaverMode = dataSaverMode
+        self.showICloudBadge = showICloudBadge
+        self.showFileSizeBadge = showFileSizeBadge
+        self.quickAlbumArchiveEnabled = quickAlbumArchiveEnabled
+        self.liveToStillEnabled = liveToStillEnabled
+        self.similarCleanupEnabled = similarCleanupEnabled
+        self.blurDetectionEnabled = blurDetectionEnabled
+        self.onThisDayReminderEnabled = onThisDayReminderEnabled
+        self.continuousReviewMode = continuousReviewMode
+        self.resumeProgressEnabled = resumeProgressEnabled
+        self.onThisDayWidgetEnabled = onThisDayWidgetEnabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case excludeFavorites
+        case excludeAlbumOrganized
+        case dataSaverMode
+        case showICloudBadge
+        case showFileSizeBadge
+        case quickAlbumArchiveEnabled
+        case liveToStillEnabled
+        case similarCleanupEnabled
+        case blurDetectionEnabled
+        case onThisDayReminderEnabled
+        case continuousReviewMode
+        case resumeProgressEnabled
+        case onThisDayWidgetEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.excludeFavorites = try container.decodeIfPresent(Bool.self, forKey: .excludeFavorites) ?? false
+        self.excludeAlbumOrganized = try container.decodeIfPresent(Bool.self, forKey: .excludeAlbumOrganized) ?? false
+        self.dataSaverMode = try container.decodeIfPresent(Bool.self, forKey: .dataSaverMode) ?? false
+        self.showICloudBadge = try container.decodeIfPresent(Bool.self, forKey: .showICloudBadge) ?? true
+        self.showFileSizeBadge = try container.decodeIfPresent(Bool.self, forKey: .showFileSizeBadge) ?? true
+        self.quickAlbumArchiveEnabled = try container.decodeIfPresent(Bool.self, forKey: .quickAlbumArchiveEnabled) ?? true
+        self.liveToStillEnabled = try container.decodeIfPresent(Bool.self, forKey: .liveToStillEnabled) ?? true
+        self.similarCleanupEnabled = try container.decodeIfPresent(Bool.self, forKey: .similarCleanupEnabled) ?? true
+        self.blurDetectionEnabled = try container.decodeIfPresent(Bool.self, forKey: .blurDetectionEnabled) ?? true
+        self.onThisDayReminderEnabled = try container.decodeIfPresent(Bool.self, forKey: .onThisDayReminderEnabled) ?? false
+        self.continuousReviewMode = try container.decodeIfPresent(Bool.self, forKey: .continuousReviewMode) ?? false
+        self.resumeProgressEnabled = try container.decodeIfPresent(Bool.self, forKey: .resumeProgressEnabled) ?? true
+        self.onThisDayWidgetEnabled = try container.decodeIfPresent(Bool.self, forKey: .onThisDayWidgetEnabled) ?? true
+    }
+
+    var enabledToolsCount: Int {
+        var count = 0
+        if similarCleanupEnabled { count += 1 }
+        if blurDetectionEnabled { count += 1 }
+        if liveToStillEnabled { count += 1 }
+        if quickAlbumArchiveEnabled { count += 1 }
+        return count
+    }
+}
+
+enum ReviewScope: Codable, Equatable, Hashable {
+    case all
+    case month(year: Int, month: Int)
+    case album(id: String, title: String)
+
+    var displayName: String {
+        switch self {
+        case .all:
+            return "全部随机"
+        case let .month(year, month):
+            return "\(year)年\(month)月"
+        case let .album(_, title):
+            return title
+        }
+    }
+
+    var isAll: Bool {
+        if case .all = self { return true }
+        return false
+    }
+}
+
+enum PhotoSortMode: String, CaseIterable, Identifiable, Codable {
+    case random
+    case newest
+    case oldest
+    case largest
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .random:
+            return "随机盲盒"
+        case .newest:
+            return "最新优先"
+        case .oldest:
+            return "最旧优先"
+        case .largest:
+            return "大文件优先"
+        }
+    }
+
+    var sfSymbol: String {
+        switch self {
+        case .random:
+            return "shuffle"
+        case .newest:
+            return "arrow.down.circle"
+        case .oldest:
+            return "arrow.up.circle"
+        case .largest:
+            return "internaldrive"
+        }
+    }
+}
+
+enum VideoFilterMode: String, CaseIterable, Identifiable, Codable {
+    case all
+    case screenRecording
+    case longVideo
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .all:
+            return "全部视频"
+        case .screenRecording:
+            return "屏幕录制"
+        case .longVideo:
+            return "长视频 >1分钟"
+        }
+    }
+
+    var sfSymbol: String {
+        switch self {
+        case .all:
+            return "film"
+        case .screenRecording:
+            return "record.circle"
+        case .longVideo:
+            return "clock"
+        }
+    }
+}
+
+enum VideoSortMode: String, CaseIterable, Identifiable, Codable {
+    case random
+    case largest
+    case longest
+    case newest
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .random:
+            return "随机盲盒"
+        case .largest:
+            return "最大优先"
+        case .longest:
+            return "最长优先"
+        case .newest:
+            return "最新优先"
+        }
+    }
+
+    var sfSymbol: String {
+        switch self {
+        case .random:
+            return "shuffle"
+        case .largest:
+            return "internaldrive"
+        case .longest:
+            return "timer"
+        case .newest:
+            return "arrow.down.circle"
+        }
+    }
+}
+
+struct MonthBucket: Identifiable, Equatable, Hashable {
+    let year: Int
+    let month: Int
+    let count: Int
+
+    var id: String {
+        String(format: "%04d-%02d", locale: Locale(identifier: "en_US_POSIX"), year, month)
+    }
+
+    var displayTitle: String {
+        "\(year)年\(month)月"
+    }
+}
+
+struct AlbumSummary: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let count: Int
+    let isEditable: Bool
+    let collection: PHAssetCollection
+
+    static func == (lhs: AlbumSummary, rhs: AlbumSummary) -> Bool {
+        lhs.id == rhs.id &&
+            lhs.title == rhs.title &&
+            lhs.count == rhs.count &&
+            lhs.isEditable == rhs.isEditable
+    }
+}
+
+struct PersistedDeckSession: Codable, Equatable {
+    let categoryRaw: String
+    let scope: ReviewScope
+    let sortModeRaw: String
+    let videoFilterRaw: String?
+    let assetIDs: [String]
+    let currentIndex: Int
+    let savedAt: Date
+}
+
+// MARK: - Analysis & Tool Models
+
+enum SimilarityThreshold: String, CaseIterable, Identifiable {
+    case strict
+    case balanced
+    case loose
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .strict:
+            return "严格"
+        case .balanced:
+            return "适中"
+        case .loose:
+            return "宽松"
+        }
+    }
+
+    var maxDistance: Float {
+        switch self {
+        case .strict:
+            return 0.35
+        case .balanced:
+            return 0.52
+        case .loose:
+            return 0.68
+        }
+    }
+}
+
+struct SimilarityGroup: Identifiable, Equatable {
+    let id: String
+    let reason: String
+    let items: [MediaItem]
+    let bestPickID: String
+    let sharpnessScores: [String: Double]
+}
+
+enum BlurSensitivity: String, CaseIterable, Identifiable {
+    case strict
+    case balanced
+    case loose
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .strict:
+            return "严格"
+        case .balanced:
+            return "适中"
+        case .loose:
+            return "宽松"
+        }
+    }
+}
+
+enum ImageQualityIssue: String, Codable, Equatable {
+    case blurry
+    case dark
+    case bright
+
+    var displayName: String {
+        switch self {
+        case .blurry:
+            return "疑似模糊"
+        case .dark:
+            return "画面过暗"
+        case .bright:
+            return "画面过曝"
+        }
+    }
+}
+
+struct BlurCandidate: Identifiable, Equatable {
+    let id: String
+    let item: MediaItem
+    let sharpnessScore: Double
+    let meanLuminance: Double
+    let issue: ImageQualityIssue
+}
+
+struct LiveToStillCandidate: Identifiable, Equatable {
+    let id: String
+    let item: MediaItem
+    let photoBytes: Int64
+    let pairedVideoBytes: Int64
+}
+
+struct LiveToStillResult: Equatable {
+    let originalID: String
+    let createdStillID: String
+    let estimatedSavedBytes: Int64
+}
+
+struct WidgetSnapshotPayload: Codable, Equatable {
+    let assetID: String
+    let dateText: String
+    let relativeText: String
+    let locationText: String?
+    let isOnThisDay: Bool
+    let updatedAt: Date
 }
 
 enum PhotoAuthorizationState: Equatable {

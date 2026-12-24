@@ -13,6 +13,7 @@ final class VideoPlaybackController: ObservableObject {
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var isBuffering: Bool = false
     @Published private(set) var loadFailed: Bool = false
+    @Published private(set) var loadedWithoutNetwork: Bool = false
     @Published private(set) var isReadyToPlay: Bool = false
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var isPausedByUser: Bool = false
@@ -27,6 +28,7 @@ final class VideoPlaybackController: ObservableObject {
     private var prefetchGeneration: UInt64 = 0
     private var prefetchedAssetID: String?
     private var prefetchedPlayerItem: AVPlayerItem?
+    private var prefetchedAllowNetwork: Bool = true
 
     private nonisolated let cleanup = PlaybackCleanupBox()
 
@@ -92,6 +94,7 @@ final class VideoPlaybackController: ObservableObject {
     func loadAndPlay(
         item: MediaItem,
         using photoService: PhotoLibraryService,
+        allowNetwork: Bool = true,
         forceReload: Bool = false
     ) {
         if !forceReload, activeAssetID == item.id, player != nil, !loadFailed {
@@ -112,6 +115,7 @@ final class VideoPlaybackController: ObservableObject {
         isLoading = true
         isBuffering = false
         loadFailed = false
+        loadedWithoutNetwork = !allowNetwork
         isReadyToPlay = false
         isPlaying = false
         isPausedByUser = false
@@ -127,7 +131,10 @@ final class VideoPlaybackController: ObservableObject {
         AudioSessionService.configureAmbient()
 
         // Consume prefetched AVPlayerItem if it matches this asset (never attach one item to two players).
-        if !forceReload, prefetchedAssetID == item.id, let cachedItem = prefetchedPlayerItem {
+        if !forceReload,
+           prefetchedAssetID == item.id,
+           let cachedItem = prefetchedPlayerItem,
+           (prefetchedAllowNetwork == allowNetwork || !allowNetwork) {
             prefetchedAssetID = nil
             prefetchedPlayerItem = nil
             installPlayer(with: cachedItem, expectedGeneration: currentGeneration, fallbackDuration: item.duration)
@@ -135,7 +142,7 @@ final class VideoPlaybackController: ObservableObject {
         }
 
         let newLoadTask = Task { [weak self] in
-            let fetchedItem = await photoService.requestPlayerItem(for: item.asset)
+            let fetchedItem = await photoService.requestPlayerItem(for: item.asset, allowNetwork: allowNetwork)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.generation == currentGeneration else { return }
@@ -144,8 +151,10 @@ final class VideoPlaybackController: ObservableObject {
                     self.isBuffering = false
                     self.isReadyToPlay = false
                     self.loadFailed = true
+                    self.loadedWithoutNetwork = !allowNetwork
                     return
                 }
+                self.loadedWithoutNetwork = false
                 self.installPlayer(
                     with: fetchedItem,
                     expectedGeneration: currentGeneration,
@@ -157,7 +166,11 @@ final class VideoPlaybackController: ObservableObject {
     }
 
     /// Optionally prefetches the next AVPlayerItem in memory without attaching it to an AVPlayer.
-    func prefetchNext(item: MediaItem?, using photoService: PhotoLibraryService) {
+    func prefetchNext(
+        item: MediaItem?,
+        using photoService: PhotoLibraryService,
+        allowNetwork: Bool = true
+    ) {
         prefetchGeneration &+= 1
         let currentPrefetchGen = prefetchGeneration
         cleanup.cancelPrefetchTask()
@@ -168,7 +181,7 @@ final class VideoPlaybackController: ObservableObject {
             return
         }
 
-        if prefetchedAssetID == item.id && prefetchedPlayerItem != nil {
+        if prefetchedAssetID == item.id && prefetchedPlayerItem != nil && prefetchedAllowNetwork == allowNetwork {
             return
         }
         if activeAssetID == item.id {
@@ -179,13 +192,14 @@ final class VideoPlaybackController: ObservableObject {
         prefetchedPlayerItem = nil
 
         let newPrefetchTask = Task { [weak self] in
-            let fetchedItem = await photoService.requestPlayerItem(for: item.asset)
+            let fetchedItem = await photoService.requestPlayerItem(for: item.asset, allowNetwork: allowNetwork)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.prefetchGeneration == currentPrefetchGen else { return }
                 guard self.activeAssetID != item.id else { return }
                 self.prefetchedAssetID = item.id
                 self.prefetchedPlayerItem = fetchedItem
+                self.prefetchedAllowNetwork = allowNetwork
             }
         }
         cleanup.setPrefetchTask(newPrefetchTask)
@@ -207,6 +221,7 @@ final class VideoPlaybackController: ObservableObject {
         isLoading = false
         isBuffering = false
         loadFailed = false
+        loadedWithoutNetwork = false
         isReadyToPlay = false
         isPlaying = false
         isPausedByUser = false

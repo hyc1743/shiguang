@@ -14,6 +14,7 @@ struct VideoFeedView: View {
     @EnvironmentObject private var statsStore: StatsStore
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var trashStore: PendingTrashStore
+    @EnvironmentObject private var resumeStore: ResumeSessionStore
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
 
@@ -23,17 +24,24 @@ struct VideoFeedView: View {
     @State private var currentIndex: Int = 0
     @State private var batchID: UUID = UUID()
     @State private var hasLoadedBatch: Bool = false
+    @State private var isPreparingBatch: Bool = false
     @State private var batchStartedWithItems: Bool = false
+    @State private var didAttemptResumeRestore: Bool = false
     @State private var dragOffsetY: CGFloat = 0
     @State private var isTransitioningPage: Bool = false
     @State private var isDeletingTransition: Bool = false
     @State private var transitionTask: Task<Void, Never>? = nil
     @State private var deleteTask: Task<Void, Never>? = nil
     @State private var shareTask: Task<Void, Never>? = nil
+    @State private var batchLoadTask: Task<Void, Never>? = nil
+    @State private var autoAdvanceTask: Task<Void, Never>? = nil
+    @State private var badgeTask: Task<Void, Never>? = nil
 
     @State private var thumbnails: [String: UIImage] = [:]
     @State private var resolvedLocations: [String: ResolvedLocation] = [:]
     @State private var locationLookupInFlight: Set<String> = []
+    @State private var cloudOnlyMap: [String: Bool] = [:]
+    @State private var forceAllowNetworkIDs: Set<String> = []
 
     @State private var viewedIDsInBatch: Set<String> = []
     @State private var favoritedIDsInBatch: Set<String> = []
@@ -48,6 +56,8 @@ struct VideoFeedView: View {
     @State private var isExportingShare: Bool = false
     @State private var sharePayload: SharePayload? = nil
     @State private var detailItem: MediaItem? = nil
+    @State private var showScopeFilterSheet: Bool = false
+    @State private var albumPickerTarget: AlbumPickerTarget? = nil
 
     @State private var favoriteInFlightIDs: Set<String> = []
     @State private var isScrubDragging: Bool = false
@@ -84,13 +94,31 @@ struct VideoFeedView: View {
         hasLoadedBatch && items.isEmpty && !batchStartedWithItems
     }
 
+    private var hasActiveFilter: Bool {
+        settingsStore.videoReviewScope != .all
+            || settingsStore.videoFilterMode != .all
+            || settingsStore.videoSortMode != .random
+    }
+
+    private var hasActiveExclusions: Bool {
+        settingsStore.featureFlags.excludeFavorites
+            || settingsStore.featureFlags.excludeAlbumOrganized
+            || !settingsStore.excludedAlbumIDs.isEmpty
+    }
+
     private var shouldPlayActiveVideo: Bool {
         isActiveTab
             && !isSuspendedByModal
             && scenePhase == .active
             && detailItem == nil
             && sharePayload == nil
+            && !showScopeFilterSheet
+            && albumPickerTarget == nil
             && currentItem != nil
+    }
+
+    private func allowNetwork(for item: MediaItem) -> Bool {
+        !settingsStore.featureFlags.dataSaverMode || forceAllowNetworkIDs.contains(item.id)
     }
 
     var body: some View {
@@ -100,6 +128,7 @@ struct VideoFeedView: View {
 
             if isShowingEmptyLibrary {
                 emptyLibraryView
+                chromeOverlay
             } else if hasLoadedBatch {
                 feedStage
                 chromeOverlay
@@ -130,7 +159,7 @@ struct VideoFeedView: View {
             }
             if isActiveTab && !isSuspendedByModal {
                 if !hasLoadedBatch {
-                    loadNewBatch()
+                    bootstrapInitialFeed()
                 } else {
                     syncPlaybackAllowance()
                     activateCurrentIndexIfNeeded()
@@ -143,6 +172,8 @@ struct VideoFeedView: View {
             cancelPendingTasks()
             playIndicatorTask?.cancel()
             toastTask?.cancel()
+            persistSessionIfNeeded()
+            resumeStore.flushPendingPersistence()
             resetInteractionAndTransitionState(cancelScrub: true)
             isExportingShare = false
             playback.stopAndRelease()
@@ -151,7 +182,7 @@ struct VideoFeedView: View {
             if active {
                 AudioSessionService.configureAmbient()
                 if !hasLoadedBatch {
-                    loadNewBatch()
+                    bootstrapInitialFeed()
                 } else {
                     syncPlaybackAllowance()
                     if !isSuspendedByModal {
@@ -159,13 +190,18 @@ struct VideoFeedView: View {
                     }
                 }
             } else {
+                autoAdvanceTask?.cancel()
+                autoAdvanceTask = nil
                 resetInteractionState(cancelScrub: true)
+                persistSessionIfNeeded()
                 playback.setCanAutoPlay(false)
                 playback.pauseForTransition()
             }
         }
         .onChange(of: isSuspendedByModal) { suspended in
             if suspended {
+                autoAdvanceTask?.cancel()
+                autoAdvanceTask = nil
                 resetInteractionState(cancelScrub: true)
                 playback.setCanAutoPlay(false)
                 playback.pauseForTransition()
@@ -178,7 +214,11 @@ struct VideoFeedView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active {
+                autoAdvanceTask?.cancel()
+                autoAdvanceTask = nil
                 resetInteractionState(cancelScrub: true)
+                persistSessionIfNeeded()
+                resumeStore.flushPendingPersistence()
             }
             syncPlaybackAllowance()
         }
@@ -194,6 +234,25 @@ struct VideoFeedView: View {
             }
             syncPlaybackAllowance()
         }
+        .onChange(of: showScopeFilterSheet) { isPresented in
+            if isPresented {
+                resetInteractionState(cancelScrub: true)
+            }
+            syncPlaybackAllowance()
+        }
+        .onChange(of: albumPickerTarget != nil) { isPresented in
+            if isPresented {
+                resetInteractionState(cancelScrub: true)
+            }
+            syncPlaybackAllowance()
+        }
+        .onChange(of: settingsStore.featureFlags.resumeProgressEnabled) { enabled in
+            if !enabled {
+                resumeStore.clearVideoSession()
+            } else {
+                persistSessionIfNeeded()
+            }
+        }
         .onChange(of: trashStore.idSet) { trashIDs in
             let pruned = deletedIDsInBatch.intersection(trashIDs)
             if pruned != deletedIDsInBatch {
@@ -206,7 +265,7 @@ struct VideoFeedView: View {
         .onChange(of: settingsStore.videoBatchSize) { newSize in
             guard hasLoadedBatch else { return }
             if isShowingEmptyLibrary || isShowingCompletion || (currentIndex == 0 && viewedIDsInBatch.count <= 1) {
-                loadNewBatch()
+                loadNewBatch(clearSavedSession: true)
             } else {
                 showToast("下次抽取将使用每组 \(newSize) 个视频")
             }
@@ -224,6 +283,26 @@ struct VideoFeedView: View {
                 .environmentObject(statsStore)
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
+        }
+        .sheet(isPresented: $showScopeFilterSheet) {
+            ScopeFilterSheet(
+                isVideo: true,
+                scope: $settingsStore.videoReviewScope,
+                photoSortMode: $settingsStore.photoSortMode,
+                videoFilterMode: $settingsStore.videoFilterMode,
+                videoSortMode: $settingsStore.videoSortMode,
+                onApply: {
+                    loadNewBatch(clearSavedSession: true)
+                }
+            )
+            .environmentObject(photoService)
+            .environmentObject(settingsStore)
+        }
+        .sheet(item: $albumPickerTarget) { target in
+            AlbumPickerSheet(assetIDs: [target.id]) { albumTitle in
+                showToast("已加入相册「\(albumTitle)」")
+            }
+            .environmentObject(settingsStore)
         }
     }
 
@@ -374,30 +453,49 @@ struct VideoFeedView: View {
             guard isCurrent, !isTransitioningPage, !isScrubDragging else { return }
             handleSingleTapPlayPause(item: item)
         }
-        .task(id: "\(item.id)-\(Int(pageSize.width))") {
+        .task(id: "\(item.id)-\(Int(pageSize.width))-\(allowNetwork(for: item))") {
             await loadThumbnailIfNeeded(for: item, viewSize: pageSize)
         }
     }
 
     private func retryOverlay(for item: MediaItem) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "icloud.slash")
+        let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode
+            && !forceAllowNetworkIDs.contains(item.id)
+            && playback.loadedWithoutNetwork
+
+        return VStack(spacing: 12) {
+            Image(systemName: blockedByDataSaver ? "icloud.and.arrow.down" : "icloud.slash")
                 .font(.system(size: 28, weight: .medium))
                 .foregroundColor(.white.opacity(0.9))
 
-            Text("视频暂无法播放，请检查网络或稍后重试")
+            Text(blockedByDataSaver ? "省流量模式：仅播放本地视频" : "视频暂无法播放，请检查网络或稍后重试")
                 .font(.system(size: 14, weight: .medium))
-                .foregroundColor(.white.opacity(0.9))
+                .foregroundColor(.white.opacity(0.95))
                 .multilineTextAlignment(.center)
+
+            if blockedByDataSaver {
+                Text("此视频位于 iCloud 云端，未自动下载")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.72))
+                    .multilineTextAlignment(.center)
+            }
 
             Button {
                 HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
-                playback.loadAndPlay(item: item, using: photoService, forceReload: true)
+                if blockedByDataSaver {
+                    forceAllowNetworkIDs.insert(item.id)
+                }
+                playback.loadAndPlay(
+                    item: item,
+                    using: photoService,
+                    allowNetwork: true,
+                    forceReload: true
+                )
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "arrow.clockwise")
+                    Image(systemName: blockedByDataSaver ? "arrow.down.circle.fill" : "arrow.clockwise")
                         .font(.system(size: 13, weight: .semibold))
-                    Text("重新加载")
+                    Text(blockedByDataSaver ? "本次加载此视频" : "重新加载")
                         .font(.system(size: 14, weight: .semibold))
                 }
                 .foregroundColor(.white)
@@ -409,7 +507,7 @@ struct VideoFeedView: View {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
-        .background(Color.black.opacity(0.58))
+        .background(Color.black.opacity(0.62))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(DesignTokens.glassBorder, lineWidth: 1)
@@ -445,6 +543,11 @@ struct VideoFeedView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
 
+            if hasActiveFilter {
+                activeFilterChip
+                    .padding(.top, 8)
+            }
+
             Spacer()
 
             if let item = currentItem {
@@ -466,13 +569,99 @@ struct VideoFeedView: View {
         }
     }
 
+    private var activeFilterChip: some View {
+        var parts: [String] = []
+        if settingsStore.videoReviewScope != .all {
+            parts.append(settingsStore.videoReviewScope.displayName)
+        }
+        if settingsStore.videoFilterMode != .all {
+            parts.append(settingsStore.videoFilterMode.displayName)
+        }
+        if settingsStore.videoSortMode != .random {
+            parts.append(settingsStore.videoSortMode.displayName)
+        }
+        let summary = parts.joined(separator: " · ")
+
+        return HStack(spacing: 8) {
+            Button {
+                HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                showScopeFilterSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(DesignTokens.accentBlue)
+                    Text(summary)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.95))
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                resetVideoFiltersAndReload()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(.white.opacity(0.65))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("清除筛选")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassCapsule()
+    }
+
     private var topBar: some View {
         HStack(spacing: 12) {
-            // Left: batch menu button
+            // Left: batch menu button with scope/filter/sort controls
             Menu {
                 Button {
+                    showScopeFilterSheet = true
+                } label: {
+                    Label("筛选与排序…", systemImage: "line.3.horizontal.decrease.circle")
+                }
+
+                Menu("快速筛选") {
+                    ForEach(VideoFilterMode.allCases) { mode in
+                        Button {
+                            guard settingsStore.videoFilterMode != mode else { return }
+                            settingsStore.videoFilterMode = mode
+                            loadNewBatch(clearSavedSession: true)
+                        } label: {
+                            if settingsStore.videoFilterMode == mode {
+                                Label(mode.displayName, systemImage: "checkmark")
+                            } else {
+                                Label(mode.displayName, systemImage: mode.sfSymbol)
+                            }
+                        }
+                    }
+                }
+
+                Menu("排序方式") {
+                    ForEach(VideoSortMode.allCases) { mode in
+                        Button {
+                            guard settingsStore.videoSortMode != mode else { return }
+                            settingsStore.videoSortMode = mode
+                            loadNewBatch(clearSavedSession: true)
+                        } label: {
+                            if settingsStore.videoSortMode == mode {
+                                Label(mode.displayName, systemImage: "checkmark")
+                            } else {
+                                Label(mode.displayName, systemImage: mode.sfSymbol)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
                     HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
-                    loadNewBatch()
+                    loadNewBatch(clearSavedSession: true)
                 } label: {
                     Label("重新抽取一批", systemImage: "arrow.triangle.2.circlepath")
                 }
@@ -564,13 +753,15 @@ struct VideoFeedView: View {
             ? playback.duration
             : item.duration
         let locationText = resolvedLocations[item.id]?.shortText
+        let showSize = settingsStore.featureFlags.showFileSizeBadge && item.estimatedBytes > 0
+        let showCloud = settingsStore.featureFlags.showICloudBadge && cloudOnlyMap[item.id] == true
 
         return Button {
             HapticService.selection(enabled: settingsStore.hapticsEnabled)
             detailItem = item
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .center, spacing: 6) {
                     Text(item.relativeDateText)
                         .font(.system(size: 20, weight: .bold))
                         .foregroundColor(.white)
@@ -586,6 +777,34 @@ struct VideoFeedView: View {
                             .overlay(
                                 Capsule()
                                     .stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+                            )
+                            .clipShape(Capsule())
+                    }
+
+                    if showSize {
+                        Text(Formatters.formatBytes(item.estimatedBytes))
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .foregroundColor(.white.opacity(0.92))
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.42))
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+                            )
+                            .clipShape(Capsule())
+                    }
+
+                    if showCloud {
+                        Image(systemName: "icloud")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(DesignTokens.accentBlue)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.42))
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
                             )
                             .clipShape(Capsule())
                     }
@@ -653,6 +872,19 @@ struct VideoFeedView: View {
             }
             .buttonStyle(.plain)
             .disabled(isExportingShare)
+
+            // Quick archive to album (when enabled in Feature Center)
+            if settingsStore.featureFlags.quickAlbumArchiveEnabled {
+                actionButton(
+                    systemImage: "folder.badge.plus",
+                    tint: .white,
+                    label: "归档",
+                    disabled: isTransitioningPage || isDeletingTransition
+                ) {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    albumPickerTarget = AlbumPickerTarget(id: item.id)
+                }
+            }
 
             // Delete (enqueue to pending trash)
             actionButton(
@@ -824,42 +1056,72 @@ struct VideoFeedView: View {
     }
 
     private var emptyLibraryView: some View {
-        VStack(spacing: 18) {
+        let filtered = hasActiveFilter || hasActiveExclusions
+
+        return VStack(spacing: 18) {
             ZStack {
                 Circle()
                     .fill(DesignTokens.glassFill)
                     .frame(width: 78, height: 78)
                     .overlay(Circle().stroke(DesignTokens.glassBorder, lineWidth: 1))
-                Image(systemName: "play.rectangle.on.rectangle")
+                Image(systemName: filtered ? "line.3.horizontal.decrease.circle" : "play.rectangle.on.rectangle")
                     .font(.system(size: 30, weight: .medium))
                     .foregroundColor(DesignTokens.textSecondary)
             }
 
             VStack(spacing: 6) {
-                Text("相册里还没有视频")
+                Text(filtered ? "当前筛选条件下没有视频" : "相册里还没有视频")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundColor(DesignTokens.textPrimary)
-                Text("录制或导入视频后，即可在这里像刷短视频一样轻松回顾与清理。")
-                    .font(.system(size: 14))
-                    .foregroundColor(DesignTokens.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
+                Text(
+                    filtered
+                        ? "可以调整筛选范围、排序方式或排除规则后再试。"
+                        : "录制或导入视频后，即可在这里像刷短视频一样轻松回顾与清理。"
+                )
+                .font(.system(size: 14))
+                .foregroundColor(DesignTokens.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
             }
 
-            Button {
-                HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
-                loadNewBatch()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.clockwise")
-                    Text("重新检查")
+            VStack(spacing: 10) {
+                if hasActiveFilter {
+                    Button {
+                        HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                        resetVideoFiltersAndReload()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.uturn.backward")
+                            Text("重置筛选条件")
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 12)
+                        .background(DesignTokens.accentIndigo)
+                        .clipShape(Capsule())
+                    }
                 }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(.white)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 12)
-                .background(DesignTokens.accentIndigo)
-                .clipShape(Capsule())
+
+                Button {
+                    HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                    loadNewBatch(clearSavedSession: true)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                        Text("重新检查")
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 12)
+                    .background(hasActiveFilter ? DesignTokens.surfaceElevated : DesignTokens.accentIndigo)
+                    .overlay(
+                        Capsule()
+                            .stroke(DesignTokens.glassBorder, lineWidth: hasActiveFilter ? 1 : 0)
+                    )
+                    .clipShape(Capsule())
+                }
             }
         }
         .padding(28)
@@ -949,7 +1211,7 @@ struct VideoFeedView: View {
 
                     Button {
                         HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
-                        loadNewBatch()
+                        loadNewBatch(clearSavedSession: true)
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "sparkles")
@@ -1072,36 +1334,141 @@ struct VideoFeedView: View {
 
     // MARK: - Feed Lifecycle & Actions
 
-    private func loadNewBatch() {
-        cancelPendingTasks()
-        playback.stopAndRelease()
-        let batch = photoService.sampleBatch(
-            category: .videos,
-            size: settingsStore.videoBatchSize,
-            seenIDs: seenStore.seenIDs,
-            prioritizeUnseen: settingsStore.prioritizeUnseen,
-            excluding: trashStore.idSet
-        )
+    private func bootstrapInitialFeed() {
+        guard !didAttemptResumeRestore else {
+            loadNewBatch(clearSavedSession: false)
+            return
+        }
+        didAttemptResumeRestore = true
 
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            batchID = UUID()
-            items = batch
-            currentIndex = 0
-            resetInteractionAndTransitionState(cancelScrub: false)
-            isExportingShare = false
-            undoStack.removeAll()
-            viewedIDsInBatch.removeAll()
-            favoritedIDsInBatch.removeAll()
-            deletedIDsInBatch.removeAll()
-            thumbnails.removeAll()
-            batchStartedWithItems = !batch.isEmpty
-            hasLoadedBatch = true
+        if settingsStore.featureFlags.resumeProgressEnabled,
+           let saved = resumeStore.loadVideoSession(),
+           saved.categoryRaw == MediaCategory.videos.rawValue,
+           saved.scope == settingsStore.videoReviewScope,
+           saved.sortModeRaw == settingsStore.videoSortMode.rawValue,
+           saved.videoFilterRaw == settingsStore.videoFilterMode.rawValue,
+           !saved.assetIDs.isEmpty {
+            let fetched = photoService.fetchMediaItems(byLocalIdentifiers: saved.assetIDs)
+            let byID = Dictionary(fetched.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let trashIDs = trashStore.idSet
+            let restored = saved.assetIDs.compactMap { id -> MediaItem? in
+                guard !trashIDs.contains(id) else { return nil }
+                return byID[id]
+            }
+            if !restored.isEmpty {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    batchID = UUID()
+                    items = restored
+                    currentIndex = min(max(saved.currentIndex, 0), restored.count - 1)
+                    resetInteractionAndTransitionState(cancelScrub: false)
+                    isExportingShare = false
+                    undoStack.removeAll()
+                    viewedIDsInBatch.removeAll()
+                    favoritedIDsInBatch.removeAll()
+                    deletedIDsInBatch.removeAll()
+                    thumbnails.removeAll()
+                    cloudOnlyMap.removeAll()
+                    forceAllowNetworkIDs.removeAll()
+                    batchStartedWithItems = true
+                    hasLoadedBatch = true
+                }
+                showToast("已恢复上次视频进度")
+                if isActiveTab && !isSuspendedByModal {
+                    activateCurrentIndexIfNeeded()
+                }
+                return
+            }
         }
 
-        if isActiveTab && !isSuspendedByModal {
-            activateCurrentIndexIfNeeded()
+        loadNewBatch(clearSavedSession: false)
+    }
+
+    private func resetVideoFiltersAndReload() {
+        settingsStore.videoReviewScope = .all
+        settingsStore.videoFilterMode = .all
+        settingsStore.videoSortMode = .random
+        loadNewBatch(clearSavedSession: true)
+    }
+
+    private func loadNewBatch(clearSavedSession: Bool, showAutoAdvanceToast: Bool = false) {
+        cancelPendingTasks()
+        playback.stopAndRelease()
+
+        if clearSavedSession {
+            resumeStore.clearVideoSession()
+        }
+
+        let targetBatchID = UUID()
+        batchID = targetBatchID
+        isPreparingBatch = true
+
+        let targetSize = settingsStore.videoBatchSize
+        let seenIDs = seenStore.seenIDs
+        let prioritizeUnseen = settingsStore.prioritizeUnseen
+        let trashIDs = trashStore.idSet
+        let scope = settingsStore.videoReviewScope
+        let filterMode = settingsStore.videoFilterMode
+        let sortMode = settingsStore.videoSortMode
+        let flags = settingsStore.featureFlags
+        let excludedAlbums = settingsStore.excludedAlbumIDs
+
+        batchLoadTask = Task {
+            let excludedAssetIDs = await Self.computeExcludedAssetIDs(
+                excludeAlbumOrganized: flags.excludeAlbumOrganized,
+                excludedAlbumIDs: excludedAlbums
+            )
+            guard !Task.isCancelled else { return }
+
+            let batch = await MainActor.run { () -> [MediaItem]? in
+                guard self.batchID == targetBatchID else { return nil }
+                return self.photoService.sampleVideoBatch(
+                    size: targetSize,
+                    seenIDs: seenIDs,
+                    prioritizeUnseen: prioritizeUnseen,
+                    excluding: trashIDs,
+                    scope: scope,
+                    filterMode: filterMode,
+                    sortMode: sortMode,
+                    excludeFavorites: flags.excludeFavorites,
+                    excludedAssetIDs: excludedAssetIDs
+                )
+            }
+            guard !Task.isCancelled, let batch else { return }
+
+            await MainActor.run {
+                guard self.batchID == targetBatchID else { return }
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    isPreparingBatch = false
+                    batchLoadTask = nil
+                    items = batch
+                    currentIndex = 0
+                    resetInteractionAndTransitionState(cancelScrub: false)
+                    isExportingShare = false
+                    undoStack.removeAll()
+                    viewedIDsInBatch.removeAll()
+                    favoritedIDsInBatch.removeAll()
+                    deletedIDsInBatch.removeAll()
+                    thumbnails.removeAll()
+                    cloudOnlyMap.removeAll()
+                    forceAllowNetworkIDs.removeAll()
+                    batchStartedWithItems = !batch.isEmpty
+                    hasLoadedBatch = true
+                }
+
+                if showAutoAdvanceToast && !batch.isEmpty {
+                    showToast("已自动抽取下一组")
+                }
+
+                persistSessionIfNeeded()
+
+                if isActiveTab && !isSuspendedByModal {
+                    activateCurrentIndexIfNeeded()
+                }
+            }
         }
     }
 
@@ -1111,17 +1478,31 @@ struct VideoFeedView: View {
 
         guard let item = currentItem else {
             playback.stopAndRelease()
+            if hasLoadedBatch && batchStartedWithItems {
+                if settingsStore.featureFlags.continuousReviewMode && isActiveTab && !isSuspendedByModal && !isPreparingBatch {
+                    scheduleContinuousAutoAdvance()
+                } else {
+                    resumeStore.clearVideoSession()
+                }
+            }
             return
         }
+
+        autoAdvanceTask?.cancel()
+        autoAdvanceTask = nil
 
         guard isActiveTab && !isSuspendedByModal else {
             playback.setCanAutoPlay(false)
             return
         }
 
-        playback.loadAndPlay(item: item, using: photoService)
-        let nextItem = (currentIndex + 1 < items.count) ? items[currentIndex + 1] : nil
-        playback.prefetchNext(item: nextItem, using: photoService)
+        let permitNetwork = allowNetwork(for: item)
+        playback.loadAndPlay(item: item, using: photoService, allowNetwork: permitNetwork)
+        if let nextItem = (currentIndex + 1 < items.count) ? items[currentIndex + 1] : nil {
+            playback.prefetchNext(item: nextItem, using: photoService, allowNetwork: allowNetwork(for: nextItem))
+        } else {
+            playback.prefetchNext(item: nil, using: photoService, allowNetwork: permitNetwork)
+        }
 
         if !viewedIDsInBatch.contains(item.id) {
             viewedIDsInBatch.insert(item.id)
@@ -1129,7 +1510,64 @@ struct VideoFeedView: View {
             seenStore.markSeen(item.id)
         }
 
+        persistSessionIfNeeded()
         resolveLocationIfNeeded(for: item)
+        loadBadgesIfNeeded(for: item)
+    }
+
+    private func scheduleContinuousAutoAdvance() {
+        guard autoAdvanceTask == nil else { return }
+        let expectedBatchID = batchID
+        autoAdvanceTask = Task {
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self.autoAdvanceTask = nil
+                guard self.batchID == expectedBatchID,
+                      self.settingsStore.featureFlags.continuousReviewMode,
+                      self.isActiveTab,
+                      !self.isSuspendedByModal,
+                      !self.isPreparingBatch,
+                      self.currentItem == nil else { return }
+                self.loadNewBatch(clearSavedSession: true, showAutoAdvanceToast: true)
+            }
+        }
+    }
+
+    private func persistSessionIfNeeded() {
+        guard settingsStore.featureFlags.resumeProgressEnabled else { return }
+        guard hasLoadedBatch, batchStartedWithItems, !items.isEmpty else { return }
+        guard currentIndex < items.count else {
+            resumeStore.clearVideoSession()
+            return
+        }
+        let session = PersistedDeckSession(
+            categoryRaw: MediaCategory.videos.rawValue,
+            scope: settingsStore.videoReviewScope,
+            sortModeRaw: settingsStore.videoSortMode.rawValue,
+            videoFilterRaw: settingsStore.videoFilterMode.rawValue,
+            assetIDs: items.map(\.id),
+            currentIndex: currentIndex,
+            savedAt: Date()
+        )
+        resumeStore.saveVideoSession(session)
+    }
+
+    private static func computeExcludedAssetIDs(
+        excludeAlbumOrganized: Bool,
+        excludedAlbumIDs: Set<String>
+    ) async -> Set<String> {
+        guard excludeAlbumOrganized || !excludedAlbumIDs.isEmpty else { return [] }
+        return await Task.detached(priority: .userInitiated) { () -> Set<String> in
+            var result = Set<String>()
+            if excludeAlbumOrganized {
+                result.formUnion(AlbumService.fetchAllOrganizedAssetIDs())
+            }
+            if !excludedAlbumIDs.isEmpty {
+                result.formUnion(AlbumService.fetchAssetIDs(inAlbumIDs: excludedAlbumIDs))
+            }
+            return result
+        }.value
     }
 
     private func syncPlaybackAllowance() {
@@ -1139,7 +1577,17 @@ struct VideoFeedView: View {
     private func handleSingleTapPlayPause(item: MediaItem) {
         guard playback.activeAssetID == item.id else { return }
         if playback.loadFailed {
-            playback.loadAndPlay(item: item, using: photoService, forceReload: true)
+            let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode
+                && !forceAllowNetworkIDs.contains(item.id)
+                && playback.loadedWithoutNetwork
+            if !blockedByDataSaver {
+                playback.loadAndPlay(
+                    item: item,
+                    using: photoService,
+                    allowNetwork: allowNetwork(for: item),
+                    forceReload: true
+                )
+            }
             return
         }
         playback.togglePlayPause()
@@ -1294,6 +1742,8 @@ struct VideoFeedView: View {
         guard !isTransitioningPage, !isDeletingTransition, let entry = undoStack.popLast() else { return }
         transitionTask?.cancel()
         deleteTask?.cancel()
+        autoAdvanceTask?.cancel()
+        autoAdvanceTask = nil
         resetInteractionState(cancelScrub: true)
         HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
 
@@ -1327,8 +1777,14 @@ struct VideoFeedView: View {
 
     private func reconcileWithPhotoLibrary() {
         if items.isEmpty {
-            if !batchStartedWithItems && isActiveTab && !isSuspendedByModal && photoService.countAssets(in: .videos) > 0 {
-                loadNewBatch()
+            if !batchStartedWithItems
+                && !isPreparingBatch
+                && isActiveTab
+                && !isSuspendedByModal
+                && !hasActiveFilter
+                && !hasActiveExclusions
+                && photoService.countAssets(in: .videos) > 0 {
+                loadNewBatch(clearSavedSession: false)
             }
             return
         }
@@ -1397,6 +1853,12 @@ struct VideoFeedView: View {
         deleteTask = nil
         shareTask?.cancel()
         shareTask = nil
+        batchLoadTask?.cancel()
+        batchLoadTask = nil
+        autoAdvanceTask?.cancel()
+        autoAdvanceTask = nil
+        badgeTask?.cancel()
+        badgeTask = nil
     }
 
     private func resetInteractionState(cancelScrub: Bool) {
@@ -1437,13 +1899,49 @@ struct VideoFeedView: View {
             for: item.asset,
             targetSize: targetSize,
             contentMode: .aspectFill,
-            allowNetwork: true
+            allowNetwork: allowNetwork(for: item)
         ) {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard !Task.isCancelled,
                       items.contains(where: { $0.id == item.id }) else { return }
                 thumbnails[item.id] = image
+            }
+        }
+    }
+
+    private func loadBadgesIfNeeded(for item: MediaItem) {
+        let needsSize = settingsStore.featureFlags.showFileSizeBadge && item.estimatedBytes <= 0
+        let needsCloud = settingsStore.featureFlags.showICloudBadge && cloudOnlyMap[item.id] == nil
+        guard needsSize || needsCloud else { return }
+
+        badgeTask?.cancel()
+        let requestBatchID = batchID
+        let targetID = item.id
+        let asset = item.asset
+
+        badgeTask = Task {
+            if needsCloud {
+                let cloudOnly = await MainActor.run { photoService.isAssetInCloudOnly(asset) }
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard self.batchID == requestBatchID else { return }
+                    self.cloudOnlyMap[targetID] = cloudOnly
+                }
+            }
+
+            if needsSize {
+                let bytes = await photoService.estimateFileSize(for: asset)
+                guard !Task.isCancelled, bytes > 0 else { return }
+                await MainActor.run {
+                    guard self.batchID == requestBatchID else { return }
+                    if let idx = self.items.firstIndex(where: { $0.id == targetID }) {
+                        self.items[idx] = self.items[idx].withEstimatedBytes(bytes)
+                    }
+                    if self.detailItem?.id == targetID {
+                        self.detailItem = self.detailItem?.withEstimatedBytes(bytes)
+                    }
+                }
             }
         }
     }
@@ -1523,4 +2021,8 @@ private struct UndoEntry {
 private struct SharePayload: Identifiable {
     let id = UUID()
     let items: [Any]
+}
+
+private struct AlbumPickerTarget: Identifiable {
+    let id: String
 }

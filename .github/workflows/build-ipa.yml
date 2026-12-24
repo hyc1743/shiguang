@@ -97,20 +97,40 @@ jobs:
             TAG="v${VERSION}"
           fi
           IPA_NAME="Shiguang-${TAG}.ipa"
+          NOWIDGET_IPA_NAME="Shiguang-${TAG}-NoWidget.ipa"
           (cd build && zip -qry "${IPA_NAME}" Payload)
           (cd build && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
-          echo "=== Verifying IPA bundle ==="
+
+          # Companion single-bundle-ID IPA for restricted free-Apple-ID signers
+          rm -rf build/Payload-NoWidget
+          cp -R build/Payload build/Payload-NoWidget
+          rm -rf build/Payload-NoWidget/Shiguang.app/PlugIns
+          (
+            cd build && \
+            rm -rf Payload-tmp && mv Payload Payload-tmp && mv Payload-NoWidget Payload && \
+            zip -qry "${NOWIDGET_IPA_NAME}" Payload && \
+            shasum -a 256 "${NOWIDGET_IPA_NAME}" > "${NOWIDGET_IPA_NAME}.sha256" && \
+            mv Payload Payload-NoWidget && mv Payload-tmp Payload
+          )
+
+          echo "=== Verifying IPA bundles ==="
           test -f "build/Payload/Shiguang.app/Shiguang"
           test -f "build/Payload/Shiguang.app/Info.plist"
           test -f "build/Payload/Shiguang.app/Assets.car"
+          test -d "build/Payload/Shiguang.app/PlugIns/ShiguangWidget.appex"
+          test -f "build/Payload/Shiguang.app/PlugIns/ShiguangWidget.appex/ShiguangWidget"
           file "build/Payload/Shiguang.app/Shiguang"
+          file "build/Payload/Shiguang.app/PlugIns/ShiguangWidget.appex/ShiguangWidget"
           plutil -lint "build/Payload/Shiguang.app/Info.plist"
+          plutil -lint "build/Payload/Shiguang.app/PlugIns/ShiguangWidget.appex/Info.plist"
           unzip -l "build/${IPA_NAME}"
           echo "IPA_PATH=build/${IPA_NAME}" >> "$GITHUB_ENV"
           echo "SHA_PATH=build/${IPA_NAME}.sha256" >> "$GITHUB_ENV"
+          echo "NOWIDGET_IPA_PATH=build/${NOWIDGET_IPA_NAME}" >> "$GITHUB_ENV"
+          echo "NOWIDGET_SHA_PATH=build/${NOWIDGET_IPA_NAME}.sha256" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
-          ls -lh build/${IPA_NAME}
-          cat build/${IPA_NAME}.sha256
+          ls -lh build/${IPA_NAME} build/${NOWIDGET_IPA_NAME}
+          cat build/${IPA_NAME}.sha256 build/${NOWIDGET_IPA_NAME}.sha256
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
@@ -119,6 +139,8 @@ jobs:
           path: |
             ${{ env.IPA_PATH }}
             ${{ env.SHA_PATH }}
+            ${{ env.NOWIDGET_IPA_PATH }}
+            ${{ env.NOWIDGET_SHA_PATH }}
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
@@ -130,21 +152,26 @@ jobs:
           body: |
             ## 拾光 Shiguang ${{ env.RELEASE_TAG }}（未签名 IPA，供自签安装）
 
-            一款原生、简洁、流畅的 iOS 照片整理与随机回顾应用，灵感源自「去留」。
+            一款原生、简洁、零内购、纯本地运行的 iOS 照片整理与回忆应用，全面解决市面上相册清理类 App 的核心痛点；**所有高级功能均可按需自由开关**，默认保持极简清爽体验。
 
-            ### 安装说明
-            1. 下载下方 `${{ env.RELEASE_TAG }}` 对应的 `.ipa` 文件。
-            2. 使用你常用的自签工具（AltStore / SideStore / Sideloadly / Feather / ESign 等）签名并安装到 iPhone。
-            3. 系统要求：**iOS 16.0 及以上**（arm64）。
-            4. 所有照片与视频处理、统计数据均在本地完成，无广告、无内购、无联网上传。
+            ### 安装包说明（二选一）
+            - **`Shiguang-${{ env.RELEASE_TAG }}.ipa`**（完整版，含「那年今日」桌面小组件 Extension，推荐 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore）
+            - **`Shiguang-${{ env.RELEASE_TAG }}-NoWidget.ipa`**（精简版，单 Bundle ID 不含小组件，适合仅剩 1 个 App ID 或不支持 App Extension 的签名工具）
+            - 系统要求：**iOS 16.0 及以上**（`arm64`）。所有处理均在本地完成，无广告、无订阅、无联网上传。
 
-            ### 核心功能
-            - 🎴 **照片盲盒整理**：自适应氛围背景、卡片手势（上滑删除、左滑跳过、右滑上一张、下滑详情、双击收藏、长按播放实况、点击沉浸查看）
-            - 🎬 **短视频式视频回顾**：竖滑切换、自动循环播放、不打断后台音乐（ambient 混音）、可拖拽进度条、右侧快捷操作栏
-            - 📂 **分类筛选与每组数量**：照片 / 截屏 / 自拍 / 实况 / 动图，支持 `15 / 20 / 30 / 50 / 100` 每组数量配置
-            - 🗺️ **照片详情与「回到那天」**：EXIF 相机参数、文件信息、Apple 地图定位与海拔，一键查看同一天拍摄的所有回忆
-            - 🗑️ **安全回收站**：先标记后集中确认删除，支持单张挽回与撤销，最终移入系统「最近删除」（30 天可恢复）
-            - 📊 **使用统计与设置**：照片 / 截屏 / 视频查看数、删除数与释放空间统计、占比进度条、触感反馈与静音开关
+            ### 核心与新增能力（均可自由开关）
+            - 🎛️ **功能中心**：独立开关管理每一项进阶能力，随心切换极简模式与全能模式
+            - 🎴 **照片盲盒 & 范围筛选**：支持全局随机 / 按月份 / 指定相册，排序支持随机 / 最新 / 最旧 / 大文件优先，单组数量扩充至 `15–500` 及「连续无限流」，支持断点续看
+            - 🛡️ **防误伤白名单**：排除指定相册（证件照/工作资料）、跳过已收藏、跳过已归档照片
+            - 🎬 **短视频回顾升级**：筛选全部 / 屏幕录制 / 长视频，支持最大/最长/最新排序，显示文件大小与 iCloud 徽标，ambient 混音不打断后台音乐
+            - 🗂️ **快捷「加入相册」归档**：「去」与「留」闭环，记忆最近使用相册并支持新建相册
+            - 🧠 **相似照片 / 连拍对比（本地 Vision）**：纯本地特征向量 + 连拍分组 + 清晰度「最佳推荐」，绝不自动盲删
+            - 🔎 **模糊 / 过暗 / 过曝废片筛查**：纯本地图像质量分析，人工复核后安全移入待删列表
+            - 🎞️ **Live Photo 实况转静态安全瘦身**：保留拍摄时间、地点、EXIF 与所属相册，原实况图移入待删（系统最近删除 30 天可恢复）
+            - 📅 **「那年今日」跨年回忆 + 多选批量整理 + 桌面小组件 + 温和本地提醒**
+            - 📶 **省流量模式**：仅用本地缓存/缩略图，不自动下载 iCloud 原图/原视频
           files: |
             ${{ env.IPA_PATH }}
             ${{ env.SHA_PATH }}
+            ${{ env.NOWIDGET_IPA_PATH }}
+            ${{ env.NOWIDGET_SHA_PATH }}

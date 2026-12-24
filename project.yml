@@ -14,8 +14,8 @@ settings:
     SUPPORTS_MACCATALYST: NO
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-    MARKETING_VERSION: "1.0.2"
-    CURRENT_PROJECT_VERSION: "3"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "4"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 targets:
   Shiguang:
@@ -26,11 +26,16 @@ targets:
         excludes:
           - "**/*.md"
           - "Info.plist"
+          - "*.entitlements"
+    dependencies:
+      - target: ShiguangWidget
+        embed: true
     settings:
       base:
         PRODUCT_NAME: Shiguang
         PRODUCT_BUNDLE_IDENTIFIER: io.github.hyc1743.shiguang
         INFOPLIST_FILE: Shiguang/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Shiguang/Shiguang.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Manual
@@ -43,6 +48,27 @@ targets:
     scheme:
       testTargets:
         - ShiguangTests
+  ShiguangWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShiguangWidget
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_NAME: ShiguangWidget
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.hyc1743.shiguang.widget
+        INFOPLIST_FILE: ShiguangWidget/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ShiguangWidget/ShiguangWidget.entitlements
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+        PROVISIONING_PROFILE_SPECIFIER: ""
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"
+        SKIP_INSTALL: YES
   ShiguangTests:
     type: bundle.unit-test
     platform: iOS

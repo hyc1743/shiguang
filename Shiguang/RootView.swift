@@ -13,15 +13,18 @@ struct RootView: View {
     @EnvironmentObject private var statsStore: StatsStore
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var trashStore: PendingTrashStore
+    @EnvironmentObject private var resumeStore: ResumeSessionStore
 
     @State private var selectedTab: AppTab = .photos
     @State private var isTabBarHidden: Bool = false
     @State private var showBatchSummary: Bool = false
     @State private var showBatchSizeSheet: Bool = false
+    @State private var showOnThisDaySheet: Bool = false
     @State private var batchSummarySource: String? = nil
+    @State private var pendingDeepLinkOnThisDay: Bool = false
 
     private var isSuspendedByModal: Bool {
-        showBatchSummary || showBatchSizeSheet
+        showBatchSummary || showBatchSizeSheet || showOnThisDaySheet
     }
 
     var body: some View {
@@ -44,6 +47,10 @@ struct RootView: View {
             photoService.refreshAuthorizationStatus()
             if photoService.authorizationState.canReadAssets {
                 AudioSessionService.configureAmbient()
+                await WidgetBridgeService.updateSnapshot(
+                    using: photoService,
+                    enabled: settingsStore.featureFlags.onThisDayWidgetEnabled
+                )
             }
         }
         .onChange(of: scenePhase) { phase in
@@ -51,9 +58,40 @@ struct RootView: View {
                 photoService.refreshAuthorizationStatus()
                 if photoService.authorizationState.canReadAssets {
                     AudioSessionService.configureAmbient()
+                    if pendingDeepLinkOnThisDay {
+                        pendingDeepLinkOnThisDay = false
+                        showOnThisDaySheet = true
+                    }
                 }
             } else if phase == .background || phase == .inactive {
                 seenStore.flushPendingPersistence()
+                resumeStore.flushPendingPersistence()
+                if photoService.authorizationState.canReadAssets {
+                    let enabled = settingsStore.featureFlags.onThisDayWidgetEnabled
+                    Task {
+                        await WidgetBridgeService.updateSnapshot(using: photoService, enabled: enabled)
+                    }
+                }
+            }
+        }
+        .onOpenURL { url in
+            if url.scheme == "shiguang", url.host == "onthisday" {
+                handleOpenOnThisDayRequest()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .shiguangOpenOnThisDay)) { _ in
+            handleOpenOnThisDayRequest()
+        }
+        .onChange(of: photoService.authorizationState) { state in
+            if state.canReadAssets && pendingDeepLinkOnThisDay {
+                pendingDeepLinkOnThisDay = false
+                showOnThisDaySheet = true
+            }
+        }
+        .onChange(of: settingsStore.featureFlags.onThisDayWidgetEnabled) { enabled in
+            guard photoService.authorizationState.canReadAssets else { return }
+            Task {
+                await WidgetBridgeService.updateSnapshot(using: photoService, enabled: enabled)
             }
         }
         .sheet(isPresented: $showBatchSummary) {
@@ -74,8 +112,23 @@ struct RootView: View {
         .sheet(isPresented: $showBatchSizeSheet) {
             BatchSizeSheet()
                 .environmentObject(settingsStore)
-                .presentationDetents([.height(360), .medium])
+                .presentationDetents([.height(440), .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showOnThisDaySheet) {
+            SameDayView(isOnThisDayMode: true)
+                .environmentObject(photoService)
+                .environmentObject(statsStore)
+                .environmentObject(trashStore)
+                .environmentObject(settingsStore)
+        }
+    }
+
+    private func handleOpenOnThisDayRequest() {
+        if photoService.authorizationState.canReadAssets {
+            showOnThisDaySheet = true
+        } else {
+            pendingDeepLinkOnThisDay = true
         }
     }
 

@@ -19,6 +19,12 @@ struct CardStackView: View {
     let queuedDeleteIDs: Set<String>
     let isLivePlaybackAllowed: Bool
     let liveStopSignal: UUID?
+    let showICloudBadge: Bool
+    let showFileSizeBadge: Bool
+    let dataSaverMode: Bool
+    let showQuickAlbumArchive: Bool
+    let showLiveToStillAction: Bool
+    let convertingLiveToStillID: String?
     let heartBurstTrigger: UUID?
     let hapticsEnabled: Bool
     let undoEvent: CardUndoEvent?
@@ -27,9 +33,12 @@ struct CardStackView: View {
     let onSkipNext: () -> Void
     let onGoPrevious: () -> Void
     let onToggleFavorite: (MediaItem) -> Void
+    let onArchiveItem: (MediaItem) -> Void
+    let onConvertLiveToStill: (MediaItem) -> Void
     let onTapUndo: () -> Void
     let onOpenDetail: (MediaItem) -> Void
     let onEnterImmersion: (MediaItem) -> Void
+    let onLivePhotoUnavailable: (Bool) -> Void
 
     @State private var dragOffset: CGSize = .zero
     @State private var lockedAxis: Axis? = nil
@@ -95,17 +104,26 @@ struct CardStackView: View {
                         isQueuedForDelete: queuedDeleteIDs.contains(prevItem.id),
                         isLivePlaybackAllowed: false,
                         liveStopSignal: liveStopSignal,
+                        showICloudBadge: showICloudBadge,
+                        showFileSizeBadge: showFileSizeBadge,
+                        dataSaverMode: dataSaverMode,
+                        showQuickAlbumArchive: showQuickAlbumArchive,
+                        showLiveToStillAction: false,
+                        isConvertingLiveToStill: false,
                         dragFeedback: .idle,
                         heartBurstTrigger: nil,
                         onImageLoaded: { id, image in
                             cacheLoadedImage(id: id, image: image)
                         },
                         onToggleFavorite: {},
+                        onTapArchiveAlbum: {},
+                        onTapConvertLiveToStill: {},
                         onTapDelete: {},
                         onTapUndo: {},
                         onOpenDetail: {},
                         onSingleTapImage: {},
-                        onDoubleTapImage: {}
+                        onDoubleTapImage: {},
+                        onLivePhotoUnavailable: { _ in }
                     )
                     .scaleEffect(0.92 + 0.08 * peekProgress)
                     .offset(x: -stageSize.width * 0.42 * (1 - peekProgress))
@@ -138,17 +156,26 @@ struct CardStackView: View {
                         isQueuedForDelete: queuedDeleteIDs.contains(item.id),
                         isLivePlaybackAllowed: false,
                         liveStopSignal: liveStopSignal,
+                        showICloudBadge: showICloudBadge,
+                        showFileSizeBadge: showFileSizeBadge,
+                        dataSaverMode: dataSaverMode,
+                        showQuickAlbumArchive: showQuickAlbumArchive,
+                        showLiveToStillAction: false,
+                        isConvertingLiveToStill: false,
                         dragFeedback: .idle,
                         heartBurstTrigger: nil,
                         onImageLoaded: { id, image in
                             cacheLoadedImage(id: id, image: image)
                         },
                         onToggleFavorite: {},
+                        onTapArchiveAlbum: {},
+                        onTapConvertLiveToStill: {},
                         onTapDelete: {},
                         onTapUndo: {},
                         onOpenDetail: {},
                         onSingleTapImage: {},
-                        onDoubleTapImage: {}
+                        onDoubleTapImage: {},
+                        onLivePhotoUnavailable: { _ in }
                     )
                     .scaleEffect(scale * (0.9 + 0.1 * fanProgress))
                     .rotationEffect(.degrees(fanRotation * (1 - Double(promoteProgress * 0.6))))
@@ -172,6 +199,12 @@ struct CardStackView: View {
                         isQueuedForDelete: queuedDeleteIDs.contains(topItem.id),
                         isLivePlaybackAllowed: isLivePlaybackAllowed,
                         liveStopSignal: liveStopSignal,
+                        showICloudBadge: showICloudBadge,
+                        showFileSizeBadge: showFileSizeBadge,
+                        dataSaverMode: dataSaverMode,
+                        showQuickAlbumArchive: showQuickAlbumArchive,
+                        showLiveToStillAction: showLiveToStillAction,
+                        isConvertingLiveToStill: convertingLiveToStillID == topItem.id,
                         dragFeedback: feedback,
                         heartBurstTrigger: heartBurstTrigger,
                         onImageLoaded: { id, image in
@@ -179,6 +212,8 @@ struct CardStackView: View {
                             onImageLoaded(id, image)
                         },
                         onToggleFavorite: { onToggleFavorite(topItem) },
+                        onTapArchiveAlbum: { onArchiveItem(topItem) },
+                        onTapConvertLiveToStill: { onConvertLiveToStill(topItem) },
                         onTapDelete: {
                             launchExitingCard(
                                 item: topItem,
@@ -197,7 +232,8 @@ struct CardStackView: View {
                         },
                         onDoubleTapImage: {
                             onToggleFavorite(topItem)
-                        }
+                        },
+                        onLivePhotoUnavailable: onLivePhotoUnavailable
                     )
                     .id(topItem.id)
                     .scaleEffect(topScale * (0.86 + 0.14 * fanProgress))

@@ -483,4 +483,242 @@ final class CoreLogicTests: XCTestCase {
         let reloaded = SeenHistoryStore(defaults: testDefaults)
         XCTAssertEqual(reloaded.seenIDs, Set(["id-1", "id-2", "id-3"]))
     }
+
+    // MARK: - v2.0.0 Tests
+
+    func testFeatureFlagsBackwardCompatibleDecoding() throws {
+        let emptyData = Data("{}".utf8)
+        let decodedEmpty = try JSONDecoder().decode(FeatureFlags.self, from: emptyData)
+        XCTAssertEqual(decodedEmpty, FeatureFlags())
+        XCTAssertEqual(decodedEmpty.enabledToolsCount, 4)
+
+        let partialData = Data(#"{"dataSaverMode": true, "blurDetectionEnabled": false, "liveToStillEnabled": false}"#.utf8)
+        let decodedPartial = try JSONDecoder().decode(FeatureFlags.self, from: partialData)
+        XCTAssertTrue(decodedPartial.dataSaverMode)
+        XCTAssertFalse(decodedPartial.blurDetectionEnabled)
+        XCTAssertFalse(decodedPartial.liveToStillEnabled)
+        XCTAssertTrue(decodedPartial.similarCleanupEnabled)
+        XCTAssertTrue(decodedPartial.quickAlbumArchiveEnabled)
+        XCTAssertTrue(decodedPartial.resumeProgressEnabled)
+        XCTAssertFalse(decodedPartial.excludeFavorites)
+        XCTAssertEqual(decodedPartial.enabledToolsCount, 2)
+    }
+
+    func testBatchSizeOptionIncludesLargeBatches() {
+        let values = BatchSizeOption.allCases.map(\.rawValue)
+        XCTAssertTrue(values.contains(200))
+        XCTAssertTrue(values.contains(500))
+        XCTAssertEqual(values, [15, 20, 30, 50, 100, 200, 500])
+    }
+
+    func testReviewScopeCodableAndDisplay() throws {
+        let scopes: [ReviewScope] = [
+            .all,
+            .month(year: 2026, month: 12),
+            .album(id: "ALBUM-1", title: "旅行")
+        ]
+
+        XCTAssertTrue(scopes[0].isAll)
+        XCTAssertEqual(scopes[0].displayName, "全部随机")
+        XCTAssertFalse(scopes[1].isAll)
+        XCTAssertEqual(scopes[1].displayName, "2026年12月")
+        XCTAssertFalse(scopes[2].isAll)
+        XCTAssertEqual(scopes[2].displayName, "旅行")
+
+        let data = try JSONEncoder().encode(scopes)
+        let decoded = try JSONDecoder().decode([ReviewScope].self, from: data)
+        XCTAssertEqual(decoded, scopes)
+    }
+
+    func testIsLikelyScreenRecording() {
+        XCTAssertTrue(
+            PhotoLibraryService.isLikelyScreenRecording(
+                filename: "RPReplay_Final1700000000.MP4",
+                pixelWidth: 886,
+                pixelHeight: 1920,
+                hasLensMetadata: false
+            )
+        )
+        XCTAssertTrue(
+            PhotoLibraryService.isLikelyScreenRecording(
+                filename: "ScreenRecording_12-24-2026.MP4",
+                pixelWidth: 1170,
+                pixelHeight: 2532,
+                hasLensMetadata: true
+            )
+        )
+        XCTAssertTrue(
+            PhotoLibraryService.isLikelyScreenRecording(
+                filename: "屏幕录制 2026.mov",
+                pixelWidth: 1080,
+                pixelHeight: 1920,
+                hasLensMetadata: false
+            )
+        )
+        // Tall modern iPhone aspect ratio without lens metadata
+        XCTAssertTrue(
+            PhotoLibraryService.isLikelyScreenRecording(
+                filename: "CLIP_001.MP4",
+                pixelWidth: 1170,
+                pixelHeight: 2532,
+                hasLensMetadata: false
+            )
+        )
+        // Normal camera video
+        XCTAssertFalse(
+            PhotoLibraryService.isLikelyScreenRecording(
+                filename: "IMG_1234.MOV",
+                pixelWidth: 1920,
+                pixelHeight: 1080,
+                hasLensMetadata: true
+            )
+        )
+        XCTAssertFalse(
+            PhotoLibraryService.isLikelyScreenRecording(
+                filename: "IMG_5678.MOV",
+                pixelWidth: 1920,
+                pixelHeight: 1080,
+                hasLensMetadata: false
+            )
+        )
+    }
+
+    func testAnalysisServiceSharpnessLuminanceAndQuality() {
+        let width = 12
+        let height = 12
+        let flat = [UInt8](repeating: 128, count: width * height)
+        var checkerboard = [UInt8](repeating: 0, count: width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                checkerboard[y * width + x] = ((x + y) % 2 == 0) ? 0 : 255
+            }
+        }
+
+        let flatSharpness = AnalysisService.computeLaplacianVariance(grayscale: flat, width: width, height: height)
+        let checkSharpness = AnalysisService.computeLaplacianVariance(grayscale: checkerboard, width: width, height: height)
+        XCTAssertEqual(flatSharpness, 0, accuracy: 0.0001)
+        XCTAssertGreaterThan(checkSharpness, 1000)
+
+        let black = [UInt8](repeating: 0, count: width * height)
+        let white = [UInt8](repeating: 255, count: width * height)
+        XCTAssertEqual(AnalysisService.computeMeanLuminance(grayscale: black, width: width, height: height), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(AnalysisService.computeMeanLuminance(grayscale: flat, width: width, height: height), 128.0 / 255.0, accuracy: 0.001)
+        XCTAssertEqual(AnalysisService.computeMeanLuminance(grayscale: white, width: width, height: height), 1.0, accuracy: 0.0001)
+
+        XCTAssertEqual(AnalysisService.classifyQuality(sharpness: 200, luminance: 0.05, sensitivity: .strict), .dark)
+        XCTAssertEqual(AnalysisService.classifyQuality(sharpness: 200, luminance: 0.96, sensitivity: .strict), .bright)
+        XCTAssertEqual(AnalysisService.classifyQuality(sharpness: 50, luminance: 0.5, sensitivity: .strict), nil)
+        XCTAssertEqual(AnalysisService.classifyQuality(sharpness: 50, luminance: 0.5, sensitivity: .balanced), .blurry)
+        XCTAssertEqual(AnalysisService.classifyQuality(sharpness: 120, luminance: 0.5, sensitivity: .loose), .blurry)
+        XCTAssertNil(AnalysisService.classifyQuality(sharpness: 300, luminance: 0.5, sensitivity: .loose))
+    }
+
+    func testAnalysisServiceClusterByDistance() {
+        let ids = ["a", "b", "c", "d", "e"]
+        // a-b close (0.2), b-c close (0.3) -> transitive cluster [0, 1, 2]
+        // d-e far (0.9) -> unclustered
+        let pairs: [String: Float] = [
+            "0-1": 0.2,
+            "1-2": 0.3,
+            "3-4": 0.9
+        ]
+        let clusters = AnalysisService.clusterByDistance(
+            ids: ids,
+            distances: { i, j in pairs["\(i)-\(j)"] },
+            maxDistance: 0.5
+        )
+        XCTAssertEqual(clusters, [[0, 1, 2]])
+
+        XCTAssertTrue(
+            AnalysisService.clusterByDistance(
+                ids: ["only"],
+                distances: { _, _ in 0.1 },
+                maxDistance: 0.5
+            ).isEmpty
+        )
+        XCTAssertTrue(
+            AnalysisService.clusterByDistance(
+                ids: ids,
+                distances: { i, j in pairs["\(i)-\(j)"] },
+                maxDistance: .nan
+            ).isEmpty
+        )
+    }
+
+    @MainActor
+    func testResumeSessionStoreAndSettingsV2Persistence() {
+        let resume = ResumeSessionStore(defaults: testDefaults)
+        XCTAssertNil(resume.loadPhotoSession())
+        XCTAssertNil(resume.loadVideoSession())
+
+        let photoSession = PersistedDeckSession(
+            categoryRaw: MediaCategory.photos.rawValue,
+            scope: .month(year: 2025, month: 8),
+            sortModeRaw: PhotoSortMode.largest.rawValue,
+            videoFilterRaw: nil,
+            assetIDs: ["p1", "p2", "p3"],
+            currentIndex: 1,
+            savedAt: Date(timeIntervalSince1970: 1_750_000_000)
+        )
+        let videoSession = PersistedDeckSession(
+            categoryRaw: MediaCategory.videos.rawValue,
+            scope: .album(id: "alb-1", title: "出行"),
+            sortModeRaw: VideoSortMode.longest.rawValue,
+            videoFilterRaw: VideoFilterMode.longVideo.rawValue,
+            assetIDs: ["v1", "v2"],
+            currentIndex: 0,
+            savedAt: Date(timeIntervalSince1970: 1_750_000_100)
+        )
+
+        resume.savePhotoSession(photoSession)
+        resume.saveVideoSession(videoSession)
+        resume.flushPendingPersistence()
+
+        let reloadedResume = ResumeSessionStore(defaults: testDefaults)
+        XCTAssertEqual(reloadedResume.loadPhotoSession(), photoSession)
+        XCTAssertEqual(reloadedResume.loadVideoSession(), videoSession)
+
+        reloadedResume.clearPhotoSession()
+        let reloadedAfterClear = ResumeSessionStore(defaults: testDefaults)
+        XCTAssertNil(reloadedAfterClear.loadPhotoSession())
+        XCTAssertEqual(reloadedAfterClear.loadVideoSession(), videoSession)
+
+        let settings = SettingsStore(defaults: testDefaults)
+        settings.excludedAlbumIDs = Set(["ex-1", "ex-2"])
+        settings.markAlbumUsed("a1")
+        settings.markAlbumUsed("a2")
+        settings.markAlbumUsed("a3")
+        settings.markAlbumUsed("a2")
+        settings.markAlbumUsed("a4")
+        XCTAssertEqual(settings.recentAlbumIDs, ["a4", "a2", "a3"])
+
+        settings.reminderHour = 25
+        settings.reminderMinute = -3
+        XCTAssertEqual(settings.reminderHour, 23)
+        XCTAssertEqual(settings.reminderMinute, 0)
+
+        settings.featureFlags.dataSaverMode = true
+        settings.photoReviewScope = .month(year: 2024, month: 5)
+        settings.photoSortMode = .oldest
+        settings.videoFilterMode = .screenRecording
+        settings.videoSortMode = .largest
+
+        let reloadedSettings = SettingsStore(defaults: testDefaults)
+        XCTAssertEqual(reloadedSettings.excludedAlbumIDs, Set(["ex-1", "ex-2"]))
+        XCTAssertEqual(reloadedSettings.recentAlbumIDs, ["a4", "a2", "a3"])
+        XCTAssertTrue(reloadedSettings.featureFlags.dataSaverMode)
+        XCTAssertEqual(reloadedSettings.photoReviewScope, .month(year: 2024, month: 5))
+        XCTAssertEqual(reloadedSettings.photoSortMode, .oldest)
+        XCTAssertEqual(reloadedSettings.videoFilterMode, .screenRecording)
+        XCTAssertEqual(reloadedSettings.videoSortMode, .largest)
+
+        reloadedSettings.resetDefaults()
+        XCTAssertEqual(reloadedSettings.featureFlags, FeatureFlags())
+        XCTAssertEqual(reloadedSettings.photoReviewScope, .all)
+        XCTAssertEqual(reloadedSettings.photoSortMode, .random)
+        XCTAssertEqual(reloadedSettings.videoFilterMode, .all)
+        XCTAssertEqual(reloadedSettings.videoSortMode, .random)
+        // excludedAlbumIDs stays intact across resetDefaults per contract
+        XCTAssertEqual(reloadedSettings.excludedAlbumIDs, Set(["ex-1", "ex-2"]))
+    }
 }

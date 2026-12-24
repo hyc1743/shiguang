@@ -10,6 +10,7 @@ struct PhotosDeckView: View {
     @EnvironmentObject private var statsStore: StatsStore
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var trashStore: PendingTrashStore
+    @EnvironmentObject private var resumeStore: ResumeSessionStore
 
     let isActiveTab: Bool
     let isSuspendedByModal: Bool
@@ -37,7 +38,16 @@ struct PhotosDeckView: View {
     @State private var immersionDismissOffset: CGFloat = 0
     @State private var immersionLoadFailed: Bool = false
     @State private var immersionRetryToken: Int = 0
+    @State private var immersionAllowOneTimeNetwork: Bool = false
     @State private var liveStopSignal: UUID? = nil
+
+    @State private var showScopeSheet: Bool = false
+    @State private var albumPickerTarget: AlbumPickerPayload? = nil
+    @State private var convertingLiveToStillID: String? = nil
+    @State private var batchLoadTask: Task<Void, Never>? = nil
+    @State private var batchLoadGeneration: UInt64 = 0
+    @State private var hasAttemptedSessionRestore: Bool = false
+    @State private var autoAdvanceTask: Task<Void, Never>? = nil
 
     @State private var detailItem: MediaItem? = nil
     @State private var sharePayload: SharePayload? = nil
@@ -78,6 +88,11 @@ struct PhotosDeckView: View {
         let items: [Any]
     }
 
+    private struct AlbumPickerPayload: Identifiable {
+        let id = UUID()
+        let assetIDs: [String]
+    }
+
     init(
         isActiveTab: Bool,
         isSuspendedByModal: Bool = false,
@@ -96,9 +111,15 @@ struct PhotosDeckView: View {
         isActiveTab &&
             !isSuspendedByModal &&
             !isImmersionActive &&
+            !showScopeSheet &&
+            albumPickerTarget == nil &&
             scenePhase == .active &&
             detailItem == nil &&
             sharePayload == nil
+    }
+
+    private var hasActiveScopeOrSort: Bool {
+        !settingsStore.photoReviewScope.isAll || settingsStore.photoSortMode != .random
     }
 
     private var currentItem: MediaItem? {
@@ -138,6 +159,13 @@ struct PhotosDeckView: View {
 
                 if photoService.authorizationState == .limited && showLimitedBanner && !isImmersionActive {
                     limitedLibraryBanner
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                        .transition(.opacity)
+                }
+
+                if hasActiveScopeOrSort && !isImmersionActive {
+                    activeScopeChip
                         .padding(.horizontal, 16)
                         .padding(.bottom, 8)
                         .transition(.opacity)
@@ -195,6 +223,12 @@ struct PhotosDeckView: View {
         }
         .task {
             if !hasLoadedInitialBatch && photoService.authorizationState.canReadAssets {
+                if settingsStore.featureFlags.resumeProgressEnabled && !hasAttemptedSessionRestore {
+                    hasAttemptedSessionRestore = true
+                    if tryRestorePersistedSession() {
+                        return
+                    }
+                }
                 drawNewBatch(category: selectedCategory)
             }
         }
@@ -208,6 +242,7 @@ struct PhotosDeckView: View {
                 if isImmersionActive {
                     exitImmersion()
                 }
+                autoAdvanceTask?.cancel()
                 liveStopSignal = UUID()
                 stopAllCaching()
             } else {
@@ -220,6 +255,7 @@ struct PhotosDeckView: View {
         }
         .onChange(of: currentIndex) { _ in
             handleActiveCardChanged()
+            persistSessionIfNeeded()
         }
         .onChange(of: photoService.libraryRevision) { _ in
             handleLibraryRevisionChanged()
@@ -232,10 +268,32 @@ struct PhotosDeckView: View {
                 showToast("下次抽取将按每组 \(newSize) 张")
             }
         }
+        .onChange(of: settingsStore.featureFlags.excludeFavorites) { _ in
+            handleFilterRuleChanged()
+        }
+        .onChange(of: settingsStore.featureFlags.excludeAlbumOrganized) { _ in
+            handleFilterRuleChanged()
+        }
+        .onChange(of: settingsStore.excludedAlbumIDs) { _ in
+            handleFilterRuleChanged()
+        }
+        .onChange(of: settingsStore.featureFlags.resumeProgressEnabled) { enabled in
+            if enabled {
+                persistSessionIfNeeded()
+            } else {
+                resumeStore.clearPhotoSession()
+            }
+        }
+        .onChange(of: settingsStore.featureFlags.dataSaverMode) { _ in
+            stopAllCaching()
+            updateCachingWindow()
+        }
         .onDisappear {
             stopAllCaching()
             toastTask?.cancel()
             completionTask?.cancel()
+            autoAdvanceTask?.cancel()
+            batchLoadTask?.cancel()
         }
         .sheet(item: $detailItem) { item in
             PhotoDetailSheet(item: item)
@@ -246,6 +304,27 @@ struct PhotosDeckView: View {
         }
         .sheet(item: $sharePayload) { payload in
             ShareSheet(items: payload.items)
+        }
+        .sheet(isPresented: $showScopeSheet) {
+            ScopeFilterSheet(
+                isVideo: false,
+                scope: $settingsStore.photoReviewScope,
+                photoSortMode: $settingsStore.photoSortMode,
+                videoFilterMode: .constant(.all),
+                videoSortMode: .constant(.random),
+                onApply: {
+                    drawNewBatch(category: selectedCategory)
+                }
+            )
+            .environmentObject(photoService)
+            .environmentObject(settingsStore)
+        }
+        .sheet(item: $albumPickerTarget) { target in
+            AlbumPickerSheet(assetIDs: target.assetIDs) { albumTitle in
+                showToast("已加入「\(albumTitle)」")
+            }
+            .environmentObject(settingsStore)
+            .environmentObject(photoService)
         }
     }
 
@@ -293,17 +372,44 @@ struct PhotosDeckView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            CategoryMenuButton(
-                selectedCategory: selectedCategory,
-                onSelectCategory: { category in
-                    guard category != selectedCategory else { return }
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                CategoryMenuButton(
+                    selectedCategory: selectedCategory,
+                    onSelectCategory: { category in
+                        guard category != selectedCategory else { return }
+                        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                        selectedCategory = category
+                        drawNewBatch(category: category)
+                    },
+                    onOpenBatchSize: onOpenBatchSize,
+                    onOpenScopeFilter: {
+                        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                        showScopeSheet = true
+                    }
+                )
+
+                Button {
                     HapticService.selection(enabled: settingsStore.hapticsEnabled)
-                    selectedCategory = category
-                    drawNewBatch(category: category)
-                },
-                onOpenBatchSize: onOpenBatchSize
-            )
+                    showScopeSheet = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(hasActiveScopeOrSort ? DesignTokens.accentBlue : DesignTokens.textPrimary)
+                            .glassCircle(size: 34)
+
+                        if hasActiveScopeOrSort {
+                            Circle()
+                                .fill(DesignTokens.accentBlue)
+                                .frame(width: 7, height: 7)
+                                .offset(x: -2, y: 2)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("筛选与排序")
+            }
 
             // Center progress bar + compact index.
             VStack(spacing: 4) {
@@ -332,7 +438,7 @@ struct PhotosDeckView: View {
                     .foregroundColor(DesignTokens.textSecondary)
                     .lineLimit(1)
             }
-            .frame(minWidth: 52, maxWidth: .infinity)
+            .frame(minWidth: 46, maxWidth: .infinity)
             .padding(.horizontal, 2)
 
             HStack(spacing: 8) {
@@ -385,6 +491,44 @@ struct PhotosDeckView: View {
                 .accessibilityLabel("分享当前照片")
             }
         }
+    }
+
+    private var activeScopeChip: some View {
+        HStack(spacing: 6) {
+            Button {
+                HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                showScopeSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: settingsStore.photoSortMode.sfSymbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(DesignTokens.accentBlue)
+                    Text("\(settingsStore.photoReviewScope.displayName) · \(settingsStore.photoSortMode.displayName)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(DesignTokens.textPrimary)
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 4)
+
+            Button {
+                HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                settingsStore.photoReviewScope = .all
+                settingsStore.photoSortMode = .random
+                drawNewBatch(category: selectedCategory)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(DesignTokens.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("清除筛选条件")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassCapsule()
     }
 
     private var limitedLibraryBanner: some View {
@@ -449,6 +593,12 @@ struct PhotosDeckView: View {
                         queuedDeleteIDs: trashStore.idSet,
                         isLivePlaybackAllowed: isLivePlaybackAllowed,
                         liveStopSignal: liveStopSignal,
+                        showICloudBadge: settingsStore.featureFlags.showICloudBadge,
+                        showFileSizeBadge: settingsStore.featureFlags.showFileSizeBadge,
+                        dataSaverMode: settingsStore.featureFlags.dataSaverMode,
+                        showQuickAlbumArchive: settingsStore.featureFlags.quickAlbumArchiveEnabled,
+                        showLiveToStillAction: settingsStore.featureFlags.liveToStillEnabled,
+                        convertingLiveToStillID: convertingLiveToStillID,
                         heartBurstTrigger: heartBurstTrigger,
                         hapticsEnabled: settingsStore.hapticsEnabled,
                         undoEvent: undoEvent,
@@ -467,6 +617,13 @@ struct PhotosDeckView: View {
                         onToggleFavorite: { item in
                             toggleFavorite(item: item)
                         },
+                        onArchiveItem: { item in
+                            HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                            albumPickerTarget = AlbumPickerPayload(assetIDs: [item.id])
+                        },
+                        onConvertLiveToStill: { item in
+                            convertLiveToStill(item: item)
+                        },
                         onTapUndo: {
                             undoLastAction()
                         },
@@ -475,6 +632,9 @@ struct PhotosDeckView: View {
                         },
                         onEnterImmersion: { item in
                             enterImmersion(for: item)
+                        },
+                        onLivePhotoUnavailable: { blockedByDataSaver in
+                            showToast(blockedByDataSaver ? "省流量模式下跳过云端实况" : "实况视频暂时无法加载")
                         }
                     )
                     .padding(.bottom, 6)
@@ -718,18 +878,27 @@ struct PhotosDeckView: View {
                 .offset(y: immersionDismissOffset)
                 .ignoresSafeArea()
             } else if immersionLoadFailed {
+                let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode && !immersionAllowOneTimeNetwork
                 VStack(spacing: 14) {
-                    Image(systemName: "icloud.slash")
+                    Image(systemName: blockedByDataSaver ? "icloud.and.arrow.down" : "icloud.slash")
                         .font(.system(size: 40, weight: .light))
                         .foregroundColor(DesignTokens.textSecondary)
-                    Text("高清图加载失败，轻点重试")
+                    Text(blockedByDataSaver ? "省流量模式 · 未自动下载" : "高清图加载失败，轻点重试")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundColor(DesignTokens.textSecondary)
+                    if blockedByDataSaver {
+                        Text("轻点仅下载此高清原图")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(DesignTokens.accentBlue)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    if blockedByDataSaver {
+                        immersionAllowOneTimeNetwork = true
+                    }
                     immersionLoadFailed = false
                     immersionRetryToken &+= 1
                 }
@@ -766,19 +935,77 @@ struct PhotosDeckView: View {
 
     // MARK: - Batch Management
 
-    private func drawNewBatch(category: MediaCategory) {
+    private func handleFilterRuleChanged() {
+        guard hasLoadedInitialBatch else { return }
+        if currentIndex == 0 || isBatchCompleted || batch.isEmpty {
+            drawNewBatch(category: selectedCategory)
+        } else {
+            showToast("筛选规则已更新，下次抽取生效")
+        }
+    }
+
+    private func drawNewBatch(category: MediaCategory, autoAdvance: Bool = false) {
         stopAllCaching()
+        completionTask?.cancel()
+        autoAdvanceTask?.cancel()
+        batchLoadTask?.cancel()
+        batchLoadGeneration &+= 1
+        let generation = batchLoadGeneration
         isLoadingBatch = true
 
         let batchSize = settingsStore.photoBatchSize
-        let sampled = photoService.sampleBatch(
-            category: category,
-            size: batchSize,
-            seenIDs: seenStore.seenIDs,
-            prioritizeUnseen: settingsStore.prioritizeUnseen,
-            excluding: trashStore.idSet
-        )
+        let scope = settingsStore.photoReviewScope
+        let sortMode = settingsStore.photoSortMode
+        let excludeFavorites = settingsStore.featureFlags.excludeFavorites
+        let excludeOrganized = settingsStore.featureFlags.excludeAlbumOrganized
+        let excludedAlbumIDs = settingsStore.excludedAlbumIDs
 
+        if !excludeOrganized && excludedAlbumIDs.isEmpty {
+            let sampled = photoService.sampleBatch(
+                category: category,
+                size: batchSize,
+                seenIDs: seenStore.seenIDs,
+                prioritizeUnseen: settingsStore.prioritizeUnseen,
+                excluding: trashStore.idSet,
+                scope: scope,
+                sortMode: sortMode,
+                excludeFavorites: excludeFavorites,
+                excludedAssetIDs: []
+            )
+            applyNewBatch(sampled, autoAdvance: autoAdvance)
+            return
+        }
+
+        batchLoadTask = Task { @MainActor in
+            let excludedAssetIDs = await Task.detached(priority: .userInitiated) { () -> Set<String> in
+                var excluded: Set<String> = []
+                if excludeOrganized {
+                    excluded.formUnion(AlbumService.fetchAllOrganizedAssetIDs())
+                }
+                if !excludedAlbumIDs.isEmpty {
+                    excluded.formUnion(AlbumService.fetchAssetIDs(inAlbumIDs: excludedAlbumIDs))
+                }
+                return excluded
+            }.value
+
+            guard !Task.isCancelled, batchLoadGeneration == generation else { return }
+
+            let sampled = photoService.sampleBatch(
+                category: category,
+                size: batchSize,
+                seenIDs: seenStore.seenIDs,
+                prioritizeUnseen: settingsStore.prioritizeUnseen,
+                excluding: trashStore.idSet,
+                scope: scope,
+                sortMode: sortMode,
+                excludeFavorites: excludeFavorites,
+                excludedAssetIDs: excludedAssetIDs
+            )
+            applyNewBatch(sampled, autoAdvance: autoAdvance)
+        }
+    }
+
+    private func applyNewBatch(_ sampled: [MediaItem], autoAdvance: Bool) {
         batch = sampled
         batchID = UUID()
         currentIndex = 0
@@ -791,6 +1018,7 @@ struct PhotosDeckView: View {
         ambientColors = Self.defaultAmbientColors
         undoEvent = nil
         completionTask?.cancel()
+        autoAdvanceTask?.cancel()
         showCompletionOverlay = false
         hasLoadedInitialBatch = true
         isLoadingBatch = false
@@ -798,6 +1026,108 @@ struct PhotosDeckView: View {
         if !sampled.isEmpty {
             updateCachingWindow()
             handleActiveCardChanged()
+            persistSessionIfNeeded()
+            if autoAdvance {
+                showToast("已自动抽取下一组")
+            }
+        } else {
+            resumeStore.clearPhotoSession()
+        }
+    }
+
+    private func tryRestorePersistedSession() -> Bool {
+        guard let session = resumeStore.loadPhotoSession(), !session.assetIDs.isEmpty else {
+            return false
+        }
+
+        let candidateCategory = MediaCategory(rawValue: session.categoryRaw) ?? .photos
+        let restoredCategory = MediaCategory.photoMenuCategories.contains(candidateCategory)
+            ? candidateCategory
+            : .photos
+        let restoredSort = PhotoSortMode(rawValue: session.sortModeRaw) ?? .random
+
+        let fetched = photoService.fetchMediaItems(byLocalIdentifiers: session.assetIDs)
+        let fetchedByID = Dictionary(
+            fetched.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let trashedIDs = trashStore.idSet
+
+        var restoredBatch: [MediaItem] = []
+        var removedBefore = 0
+        for (idx, id) in session.assetIDs.enumerated() {
+            if let item = fetchedByID[id], !trashedIDs.contains(id) {
+                let merged = MediaItem(
+                    id: item.id,
+                    asset: item.asset,
+                    category: restoredCategory,
+                    creationDate: item.creationDate,
+                    pixelWidth: item.pixelWidth,
+                    pixelHeight: item.pixelHeight,
+                    duration: item.duration,
+                    isLivePhoto: item.isLivePhoto,
+                    isVideo: item.isVideo,
+                    isFavorite: item.isFavorite,
+                    estimatedBytes: item.estimatedBytes
+                )
+                restoredBatch.append(merged)
+            } else if idx < session.currentIndex {
+                removedBefore += 1
+            }
+        }
+
+        let adjustedIndex = max(0, session.currentIndex - removedBefore)
+        guard !restoredBatch.isEmpty, adjustedIndex < restoredBatch.count else {
+            resumeStore.clearPhotoSession()
+            return false
+        }
+
+        selectedCategory = restoredCategory
+        settingsStore.photoReviewScope = session.scope
+        settingsStore.photoSortMode = restoredSort
+        batch = restoredBatch
+        batchID = UUID()
+        currentIndex = adjustedIndex
+        undoStack.removeAll()
+        batchViewedIDs.removeAll()
+        batchFavoritedIDs.removeAll()
+        batchDeletedIDs.removeAll()
+        dominantColorCache.removeAll()
+        activePreviewImage = nil
+        ambientColors = Self.defaultAmbientColors
+        undoEvent = nil
+        showCompletionOverlay = false
+        hasLoadedInitialBatch = true
+        isLoadingBatch = false
+
+        updateCachingWindow()
+        handleActiveCardChanged()
+        persistSessionIfNeeded()
+        showToast("已恢复上次进度")
+        return true
+    }
+
+    private func persistSessionIfNeeded() {
+        guard settingsStore.featureFlags.resumeProgressEnabled else {
+            resumeStore.clearPhotoSession()
+            return
+        }
+        guard hasLoadedInitialBatch else { return }
+
+        if !batch.isEmpty && currentIndex < batch.count {
+            resumeStore.savePhotoSession(
+                PersistedDeckSession(
+                    categoryRaw: selectedCategory.rawValue,
+                    scope: settingsStore.photoReviewScope,
+                    sortModeRaw: settingsStore.photoSortMode.rawValue,
+                    videoFilterRaw: nil,
+                    assetIDs: batch.map(\.id),
+                    currentIndex: currentIndex,
+                    savedAt: Date()
+                )
+            )
+        } else {
+            resumeStore.clearPhotoSession()
         }
     }
 
@@ -807,14 +1137,28 @@ struct PhotosDeckView: View {
 
         guard let item = currentItem else {
             completionTask?.cancel()
+            autoAdvanceTask?.cancel()
             if isBatchCompleted {
-                completionTask = Task {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    guard !Task.isCancelled else { return }
-                    await MainActor.run {
-                        if isBatchCompleted {
-                            withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-                                showCompletionOverlay = true
+                resumeStore.clearPhotoSession()
+                if settingsStore.featureFlags.continuousReviewMode {
+                    autoAdvanceTask = Task {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            if isActiveTab && isBatchCompleted && settingsStore.featureFlags.continuousReviewMode {
+                                drawNewBatch(category: selectedCategory, autoAdvance: true)
+                            }
+                        }
+                    }
+                } else {
+                    completionTask = Task {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            if isBatchCompleted {
+                                withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                                    showCompletionOverlay = true
+                                }
                             }
                         }
                     }
@@ -824,6 +1168,7 @@ struct PhotosDeckView: View {
         }
 
         completionTask?.cancel()
+        autoAdvanceTask?.cancel()
         showCompletionOverlay = false
 
         if !batchViewedIDs.contains(item.id) {
@@ -962,7 +1307,13 @@ struct PhotosDeckView: View {
 
         let start = max(0, currentIndex - 1)
         let end = min(batch.count, currentIndex + 6)
-        let windowAssets = start < end ? batch[start..<end].map(\.asset) : []
+        let rawWindowAssets = start < end ? batch[start..<end].map(\.asset) : []
+        let windowAssets: [PHAsset]
+        if settingsStore.featureFlags.dataSaverMode {
+            windowAssets = rawWindowAssets.filter { !photoService.isAssetInCloudOnly($0) }
+        } else {
+            windowAssets = rawWindowAssets
+        }
 
         let newIDs = Set(windowAssets.map(\.localIdentifier))
         let toStop = cachedAssets.filter { !newIDs.contains($0.localIdentifier) }
@@ -1044,10 +1395,35 @@ struct PhotosDeckView: View {
 
         HapticService.selection(enabled: settingsStore.hapticsEnabled)
         completionTask?.cancel()
+        autoAdvanceTask?.cancel()
         showCompletionOverlay = false
         let direction: CardUndoDirection = record.action == .deleted ? .fromTop : .fromLeft
         currentIndex = targetIndex
         undoEvent = CardUndoEvent(id: UUID(), direction: direction)
+    }
+
+    private func convertLiveToStill(item: MediaItem) {
+        guard convertingLiveToStillID == nil, item.isLivePhoto else { return }
+        convertingLiveToStillID = item.id
+        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+        showToast("正在安全转为静态…")
+
+        Task { @MainActor in
+            defer {
+                convertingLiveToStillID = nil
+            }
+            do {
+                let result = try await LiveToStillService.convertToStill(item: item)
+                let savedBytes: Int64? = result.estimatedSavedBytes > 0 ? result.estimatedSavedBytes : nil
+                trashStore.enqueue(item: item, estimatedBytes: savedBytes)
+                batchDeletedIDs.insert(item.id)
+                HapticService.notification(.success, enabled: settingsStore.hapticsEnabled)
+                showToast("已生成静态副本，原实况图已入待删")
+            } catch {
+                HapticService.notification(.error, enabled: settingsStore.hapticsEnabled)
+                showToast("转换失败，请稍后重试")
+            }
+        }
     }
 
     private func toggleFavorite(item: MediaItem) {
@@ -1115,6 +1491,7 @@ struct PhotosDeckView: View {
         immersionImage = activePreviewImage
         immersionDismissOffset = 0
         immersionLoadFailed = false
+        immersionAllowOneTimeNetwork = false
         immersionRetryToken = 0
         withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
             isImmersionActive = true
@@ -1133,6 +1510,7 @@ struct PhotosDeckView: View {
                 immersionItem = nil
                 immersionImage = nil
                 immersionLoadFailed = false
+                immersionAllowOneTimeNetwork = false
             }
         }
     }
@@ -1144,11 +1522,12 @@ struct PhotosDeckView: View {
             width: min(max(screen.width * scale * 2.0, 1600), 2800),
             height: min(max(screen.height * scale * 2.0, 1600), 2800)
         )
+        let allowNetwork = !settingsStore.featureFlags.dataSaverMode || immersionAllowOneTimeNetwork
         let highRes = await photoService.requestImage(
             for: item.asset,
             targetSize: target,
             contentMode: .aspectFit,
-            allowNetwork: true
+            allowNetwork: allowNetwork
         )
         guard !Task.isCancelled, immersionItem?.id == item.id else { return }
         if let highRes {

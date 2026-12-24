@@ -12,6 +12,16 @@ final class SettingsStore: ObservableObject {
         static let videoStartsMuted = "shiguang.settings.videoStartsMuted"
         static let prioritizeUnseen = "shiguang.settings.prioritizeUnseen"
         static let showGestureHints = "shiguang.settings.showGestureHints"
+        static let featureFlags = "shiguang.settings.featureFlags"
+        static let excludedAlbumIDs = "shiguang.settings.excludedAlbumIDs"
+        static let recentAlbumIDs = "shiguang.settings.recentAlbumIDs"
+        static let reminderHour = "shiguang.settings.reminderHour"
+        static let reminderMinute = "shiguang.settings.reminderMinute"
+        static let photoReviewScope = "shiguang.settings.photoReviewScope"
+        static let photoSortMode = "shiguang.settings.photoSortMode"
+        static let videoReviewScope = "shiguang.settings.videoReviewScope"
+        static let videoFilterMode = "shiguang.settings.videoFilterMode"
+        static let videoSortMode = "shiguang.settings.videoSortMode"
     }
 
     private let defaults: UserDefaults
@@ -69,6 +79,86 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    @Published var featureFlags: FeatureFlags {
+        didSet {
+            guard !isRestoring else { return }
+            saveJSON(featureFlags, forKey: Keys.featureFlags)
+        }
+    }
+
+    @Published var excludedAlbumIDs: Set<String> {
+        didSet {
+            guard !isRestoring else { return }
+            saveJSON(Array(excludedAlbumIDs), forKey: Keys.excludedAlbumIDs)
+        }
+    }
+
+    @Published var recentAlbumIDs: [String] {
+        didSet {
+            guard !isRestoring else { return }
+            saveJSON(recentAlbumIDs, forKey: Keys.recentAlbumIDs)
+        }
+    }
+
+    @Published var reminderHour: Int {
+        didSet {
+            guard !isRestoring else { return }
+            let sanitized = min(23, max(0, reminderHour))
+            if sanitized != reminderHour {
+                reminderHour = sanitized
+                return
+            }
+            defaults.set(sanitized, forKey: Keys.reminderHour)
+        }
+    }
+
+    @Published var reminderMinute: Int {
+        didSet {
+            guard !isRestoring else { return }
+            let sanitized = min(59, max(0, reminderMinute))
+            if sanitized != reminderMinute {
+                reminderMinute = sanitized
+                return
+            }
+            defaults.set(sanitized, forKey: Keys.reminderMinute)
+        }
+    }
+
+    @Published var photoReviewScope: ReviewScope {
+        didSet {
+            guard !isRestoring else { return }
+            saveJSON(photoReviewScope, forKey: Keys.photoReviewScope)
+        }
+    }
+
+    @Published var photoSortMode: PhotoSortMode {
+        didSet {
+            guard !isRestoring else { return }
+            defaults.set(photoSortMode.rawValue, forKey: Keys.photoSortMode)
+        }
+    }
+
+    @Published var videoReviewScope: ReviewScope {
+        didSet {
+            guard !isRestoring else { return }
+            saveJSON(videoReviewScope, forKey: Keys.videoReviewScope)
+        }
+    }
+
+    @Published var videoFilterMode: VideoFilterMode {
+        didSet {
+            guard !isRestoring else { return }
+            defaults.set(videoFilterMode.rawValue, forKey: Keys.videoFilterMode)
+        }
+    }
+
+    @Published var videoSortMode: VideoSortMode {
+        didSet {
+            guard !isRestoring else { return }
+            defaults.set(videoSortMode.rawValue, forKey: Keys.videoSortMode)
+        }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -82,6 +172,84 @@ final class SettingsStore: ObservableObject {
         self.videoStartsMuted = (defaults.object(forKey: Keys.videoStartsMuted) as? Bool) ?? false
         self.prioritizeUnseen = (defaults.object(forKey: Keys.prioritizeUnseen) as? Bool) ?? true
         self.showGestureHints = (defaults.object(forKey: Keys.showGestureHints) as? Bool) ?? true
+
+        if let data = defaults.data(forKey: Keys.featureFlags),
+           let decoded = try? JSONDecoder().decode(FeatureFlags.self, from: data) {
+            self.featureFlags = decoded
+        } else {
+            self.featureFlags = FeatureFlags()
+        }
+
+        if let data = defaults.data(forKey: Keys.excludedAlbumIDs),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            self.excludedAlbumIDs = Set(decoded.filter { !$0.isEmpty })
+        } else {
+            self.excludedAlbumIDs = []
+        }
+
+        if let data = defaults.data(forKey: Keys.recentAlbumIDs),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            var unique: [String] = []
+            var seen = Set<String>()
+            for id in decoded where !id.isEmpty && seen.insert(id).inserted {
+                unique.append(id)
+                if unique.count == 3 { break }
+            }
+            self.recentAlbumIDs = unique
+        } else {
+            self.recentAlbumIDs = []
+        }
+
+        let storedHour = (defaults.object(forKey: Keys.reminderHour) as? Int) ?? 20
+        self.reminderHour = min(23, max(0, storedHour))
+
+        let storedMinute = (defaults.object(forKey: Keys.reminderMinute) as? Int) ?? 30
+        self.reminderMinute = min(59, max(0, storedMinute))
+
+        if let data = defaults.data(forKey: Keys.photoReviewScope),
+           let decoded = try? JSONDecoder().decode(ReviewScope.self, from: data) {
+            self.photoReviewScope = decoded
+        } else {
+            self.photoReviewScope = .all
+        }
+
+        if let raw = defaults.string(forKey: Keys.photoSortMode),
+           let decoded = PhotoSortMode(rawValue: raw) {
+            self.photoSortMode = decoded
+        } else {
+            self.photoSortMode = .random
+        }
+
+        if let data = defaults.data(forKey: Keys.videoReviewScope),
+           let decoded = try? JSONDecoder().decode(ReviewScope.self, from: data) {
+            self.videoReviewScope = decoded
+        } else {
+            self.videoReviewScope = .all
+        }
+
+        if let raw = defaults.string(forKey: Keys.videoFilterMode),
+           let decoded = VideoFilterMode(rawValue: raw) {
+            self.videoFilterMode = decoded
+        } else {
+            self.videoFilterMode = .all
+        }
+
+        if let raw = defaults.string(forKey: Keys.videoSortMode),
+           let decoded = VideoSortMode(rawValue: raw) {
+            self.videoSortMode = decoded
+        } else {
+            self.videoSortMode = .random
+        }
+    }
+
+    func markAlbumUsed(_ id: String) {
+        guard !id.isEmpty else { return }
+        var updated = recentAlbumIDs.filter { $0 != id }
+        updated.insert(id, at: 0)
+        if updated.count > 3 {
+            updated = Array(updated.prefix(3))
+        }
+        recentAlbumIDs = updated
     }
 
     func resetDefaults() {
@@ -92,6 +260,14 @@ final class SettingsStore: ObservableObject {
         videoStartsMuted = false
         prioritizeUnseen = true
         showGestureHints = true
+        featureFlags = FeatureFlags()
+        reminderHour = 20
+        reminderMinute = 30
+        photoReviewScope = .all
+        photoSortMode = .random
+        videoReviewScope = .all
+        videoFilterMode = .all
+        videoSortMode = .random
         isRestoring = false
 
         defaults.set(photoBatchSize, forKey: Keys.photoBatchSize)
@@ -100,6 +276,20 @@ final class SettingsStore: ObservableObject {
         defaults.set(videoStartsMuted, forKey: Keys.videoStartsMuted)
         defaults.set(prioritizeUnseen, forKey: Keys.prioritizeUnseen)
         defaults.set(showGestureHints, forKey: Keys.showGestureHints)
+        saveJSON(featureFlags, forKey: Keys.featureFlags)
+        defaults.set(reminderHour, forKey: Keys.reminderHour)
+        defaults.set(reminderMinute, forKey: Keys.reminderMinute)
+        saveJSON(photoReviewScope, forKey: Keys.photoReviewScope)
+        defaults.set(photoSortMode.rawValue, forKey: Keys.photoSortMode)
+        saveJSON(videoReviewScope, forKey: Keys.videoReviewScope)
+        defaults.set(videoFilterMode.rawValue, forKey: Keys.videoFilterMode)
+        defaults.set(videoSortMode.rawValue, forKey: Keys.videoSortMode)
+    }
+
+    private func saveJSON<T: Encodable>(_ value: T, forKey key: String) {
+        if let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: key)
+        }
     }
 }
 
@@ -252,7 +442,8 @@ final class SeenHistoryStore: ObservableObject {
 
     private func persistAsynchronously() {
         let snapshot = Array(seenIDs)
-        let targetDefaults = defaults
+        let defaultsBox = UserDefaultsBox(defaults)
+        let storageKey = Self.storageKey
         let generation = generationBox.next()
         let box = generationBox
         persistenceQueue.async {
@@ -261,14 +452,15 @@ final class SeenHistoryStore: ObservableObject {
                 return
             }
             if box.isLatest(generation) {
-                targetDefaults.set(data, forKey: Self.storageKey)
+                defaultsBox.defaults.set(data, forKey: storageKey)
             }
         }
     }
 
     private func persistSynchronously() {
         let snapshot = Array(seenIDs)
-        let targetDefaults = defaults
+        let defaultsBox = UserDefaultsBox(defaults)
+        let storageKey = Self.storageKey
         let generation = generationBox.next()
         let box = generationBox
         persistenceQueue.sync {
@@ -276,8 +468,16 @@ final class SeenHistoryStore: ObservableObject {
                   box.isLatest(generation) else {
                 return
             }
-            targetDefaults.set(data, forKey: Self.storageKey)
+            defaultsBox.defaults.set(data, forKey: storageKey)
         }
+    }
+}
+
+private final class UserDefaultsBox: @unchecked Sendable {
+    let defaults: UserDefaults
+
+    init(_ defaults: UserDefaults) {
+        self.defaults = defaults
     }
 }
 
@@ -423,6 +623,151 @@ final class PendingTrashStore: ObservableObject {
     private func persist() {
         if let data = try? JSONEncoder().encode(entries) {
             defaults.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
+// MARK: - Resume Session Store
+
+@MainActor
+final class ResumeSessionStore: ObservableObject {
+    private static let photoKey = "shiguang.resume.photoSession"
+    private static let videoKey = "shiguang.resume.videoSession"
+
+    private let defaults: UserDefaults
+    private let persistenceQueue = DispatchQueue(
+        label: "io.github.hyc1743.shiguang.resumeSession.persistence",
+        qos: .utility
+    )
+    private let photoGenBox = PersistenceGenerationBox()
+    private let videoGenBox = PersistenceGenerationBox()
+
+    private var cachedPhotoSession: PersistedDeckSession?
+    private var cachedVideoSession: PersistedDeckSession?
+    private var photoPersistTask: Task<Void, Never>?
+    private var videoPersistTask: Task<Void, Never>?
+    private var hasPendingPhotoPersist = false
+    private var hasPendingVideoPersist = false
+
+    private var shouldDebouncePersistence: Bool {
+        defaults === UserDefaults.standard
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.photoKey),
+           let decoded = try? JSONDecoder().decode(PersistedDeckSession.self, from: data) {
+            self.cachedPhotoSession = decoded
+        }
+        if let data = defaults.data(forKey: Self.videoKey),
+           let decoded = try? JSONDecoder().decode(PersistedDeckSession.self, from: data) {
+            self.cachedVideoSession = decoded
+        }
+    }
+
+    func savePhotoSession(_ session: PersistedDeckSession) {
+        cachedPhotoSession = session
+        guard shouldDebouncePersistence else {
+            persistSync(session, key: Self.photoKey, genBox: photoGenBox)
+            return
+        }
+        hasPendingPhotoPersist = true
+        guard photoPersistTask == nil else { return }
+        photoPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.photoPersistTask = nil
+            guard self.hasPendingPhotoPersist else { return }
+            self.hasPendingPhotoPersist = false
+            self.persistAsync(self.cachedPhotoSession, key: Self.photoKey, genBox: self.photoGenBox)
+        }
+    }
+
+    func loadPhotoSession() -> PersistedDeckSession? {
+        cachedPhotoSession
+    }
+
+    func clearPhotoSession() {
+        photoPersistTask?.cancel()
+        photoPersistTask = nil
+        hasPendingPhotoPersist = false
+        cachedPhotoSession = nil
+        persistSync(nil, key: Self.photoKey, genBox: photoGenBox)
+    }
+
+    func saveVideoSession(_ session: PersistedDeckSession) {
+        cachedVideoSession = session
+        guard shouldDebouncePersistence else {
+            persistSync(session, key: Self.videoKey, genBox: videoGenBox)
+            return
+        }
+        hasPendingVideoPersist = true
+        guard videoPersistTask == nil else { return }
+        videoPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.videoPersistTask = nil
+            guard self.hasPendingVideoPersist else { return }
+            self.hasPendingVideoPersist = false
+            self.persistAsync(self.cachedVideoSession, key: Self.videoKey, genBox: self.videoGenBox)
+        }
+    }
+
+    func loadVideoSession() -> PersistedDeckSession? {
+        cachedVideoSession
+    }
+
+    func clearVideoSession() {
+        videoPersistTask?.cancel()
+        videoPersistTask = nil
+        hasPendingVideoPersist = false
+        cachedVideoSession = nil
+        persistSync(nil, key: Self.videoKey, genBox: videoGenBox)
+    }
+
+    func flushPendingPersistence() {
+        photoPersistTask?.cancel()
+        photoPersistTask = nil
+        if hasPendingPhotoPersist {
+            hasPendingPhotoPersist = false
+            persistSync(cachedPhotoSession, key: Self.photoKey, genBox: photoGenBox)
+        }
+
+        videoPersistTask?.cancel()
+        videoPersistTask = nil
+        if hasPendingVideoPersist {
+            hasPendingVideoPersist = false
+            persistSync(cachedVideoSession, key: Self.videoKey, genBox: videoGenBox)
+        }
+    }
+
+    private func persistAsync(_ session: PersistedDeckSession?, key: String, genBox: PersistenceGenerationBox) {
+        let defaultsBox = UserDefaultsBox(defaults)
+        let generation = genBox.next()
+        persistenceQueue.async {
+            guard genBox.isLatest(generation) else { return }
+            if let session {
+                guard let data = try? JSONEncoder().encode(session),
+                      genBox.isLatest(generation) else { return }
+                defaultsBox.defaults.set(data, forKey: key)
+            } else {
+                defaultsBox.defaults.removeObject(forKey: key)
+            }
+        }
+    }
+
+    private func persistSync(_ session: PersistedDeckSession?, key: String, genBox: PersistenceGenerationBox) {
+        let defaultsBox = UserDefaultsBox(defaults)
+        let generation = genBox.next()
+        persistenceQueue.sync {
+            guard genBox.isLatest(generation) else { return }
+            if let session {
+                guard let data = try? JSONEncoder().encode(session),
+                      genBox.isLatest(generation) else { return }
+                defaultsBox.defaults.set(data, forKey: key)
+            } else {
+                defaultsBox.defaults.removeObject(forKey: key)
+            }
         }
     }
 }

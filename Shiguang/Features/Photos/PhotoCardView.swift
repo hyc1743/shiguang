@@ -29,18 +29,30 @@ struct PhotoCardView: View {
     let isQueuedForDelete: Bool
     let isLivePlaybackAllowed: Bool
     let liveStopSignal: UUID?
+    let showICloudBadge: Bool
+    let showFileSizeBadge: Bool
+    let dataSaverMode: Bool
+    let showQuickAlbumArchive: Bool
+    let showLiveToStillAction: Bool
+    let isConvertingLiveToStill: Bool
     let dragFeedback: CardDragFeedback
     let heartBurstTrigger: UUID?
     let onImageLoaded: (String, UIImage) -> Void
     let onToggleFavorite: () -> Void
+    let onTapArchiveAlbum: () -> Void
+    let onTapConvertLiveToStill: () -> Void
     let onTapDelete: () -> Void
     let onTapUndo: () -> Void
     let onOpenDetail: () -> Void
     let onSingleTapImage: () -> Void
     let onDoubleTapImage: () -> Void
+    let onLivePhotoUnavailable: (Bool) -> Void
 
     @State private var loadedImage: UIImage?
     @State private var loadFailed: Bool = false
+    @State private var failedUnderDataSaver: Bool = false
+    @State private var allowOneTimeNetwork: Bool = false
+    @State private var isInCloudOnly: Bool = false
     @State private var retryToken: Int = 0
     @State private var resolvedLocation: ResolvedLocation?
     @State private var livePhoto: PHLivePhoto?
@@ -123,30 +135,55 @@ struct PhotoCardView: View {
                         .allowsHitTesting(false)
                 }
 
-                if isTopCard && isQueuedForDelete {
+                if isTopCard && (isQueuedForDelete || (showICloudBadge && isInCloudOnly) || (showFileSizeBadge && item.estimatedBytes > 0)) {
                     VStack {
-                        HStack {
-                            HStack(spacing: 5) {
-                                Image(systemName: "trash.fill")
-                                    .font(.system(size: 11, weight: .bold))
-                                Text("待删")
-                                    .font(.system(size: 12, weight: .bold))
+                        HStack(spacing: 6) {
+                            if isQueuedForDelete {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "trash.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text("待删")
+                                        .font(.system(size: 11, weight: .bold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule()
+                                        .fill(DesignTokens.destructiveRed.opacity(0.88))
+                                        .overlay(
+                                            Capsule()
+                                                .stroke(Color.white.opacity(0.28), lineWidth: 0.7)
+                                        )
+                                )
                             }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(
-                                Capsule()
-                                    .fill(DesignTokens.destructiveRed.opacity(0.88))
-                                    .overlay(
-                                        Capsule()
-                                            .stroke(Color.white.opacity(0.28), lineWidth: 0.7)
-                                    )
-                            )
-                            .padding(.top, 16)
-                            .padding(.leading, 16)
+
+                            if showICloudBadge && isInCloudOnly {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "icloud")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("iCloud")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .foregroundColor(.white.opacity(0.92))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .glassCapsule()
+                            }
+
+                            if showFileSizeBadge && item.estimatedBytes > 0 {
+                                Text(Formatters.formatBytes(item.estimatedBytes))
+                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                    .foregroundColor(.white.opacity(0.92))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .glassCapsule()
+                            }
+
                             Spacer()
                         }
+                        .padding(.top, 14)
+                        .padding(.horizontal, 14)
                         Spacer()
                     }
                     .allowsHitTesting(false)
@@ -215,11 +252,14 @@ struct PhotoCardView: View {
                     .stroke(DesignTokens.glassBorder.opacity(isTopCard ? 0.9 : 0.45), lineWidth: 0.9)
             )
             .shadow(color: Color.black.opacity(isTopCard ? 0.48 : 0.28), radius: isTopCard ? 26 : 14, x: 0, y: isTopCard ? 16 : 8)
-            .task(id: "\(item.id)-\(retryToken)") {
+            .task(id: "\(item.id)-\(retryToken)-\(dataSaverMode)") {
                 await loadCardImage(targetPixelSize: targetPixelSize)
             }
-            .task(id: "\(item.id)-\(isTopCard || isNearTop)") {
+            .task(id: "\(item.id)-\(isTopCard || isNearTop)-\(showICloudBadge || dataSaverMode)") {
                 guard isTopCard || isNearTop else { return }
+                if showICloudBadge || dataSaverMode {
+                    isInCloudOnly = photoService.isAssetInCloudOnly(item.asset)
+                }
                 await loadLocation()
             }
             .onChange(of: isLiveLongPressing) { pressing in
@@ -254,6 +294,9 @@ struct PhotoCardView: View {
                 livePhoto = nil
                 resolvedLocation = nil
                 loadFailed = false
+                failedUnderDataSaver = false
+                allowOneTimeNetwork = false
+                isInCloudOnly = false
             }
             .onDisappear {
                 stopLivePhotoPlayback()
@@ -315,17 +358,26 @@ struct PhotoCardView: View {
                 )
             } else if loadFailed {
                 VStack(spacing: 12) {
-                    Image(systemName: "icloud.slash")
+                    Image(systemName: failedUnderDataSaver ? "icloud.and.arrow.down" : "icloud.slash")
                         .font(.system(size: 38, weight: .light))
                         .foregroundColor(DesignTokens.textSecondary)
-                    Text("加载失败，轻点重试")
+                    Text(failedUnderDataSaver ? "省流量模式 · 未自动下载" : "加载失败，轻点重试")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundColor(DesignTokens.textSecondary)
+                    if failedUnderDataSaver {
+                        Text("轻点仅下载此原图")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(DesignTokens.accentBlue)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    if failedUnderDataSaver {
+                        allowOneTimeNetwork = true
+                    }
+                    failedUnderDataSaver = false
                     loadFailed = false
                     retryToken &+= 1
                 }
@@ -376,6 +428,33 @@ struct PhotoCardView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("播放实况照片")
+
+                        if isTopCard && showLiveToStillAction && !isQueuedForDelete {
+                            Button {
+                                onTapConvertLiveToStill()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    if isConvertingLiveToStill {
+                                        ProgressView()
+                                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                            .scaleEffect(0.55)
+                                    } else {
+                                        Image(systemName: "photo")
+                                            .font(.system(size: 9, weight: .semibold))
+                                    }
+                                    Text("转静态")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .foregroundColor(.white.opacity(0.95))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(DesignTokens.accentIndigo.opacity(0.55)))
+                                .overlay(Capsule().stroke(Color.white.opacity(0.26), lineWidth: 0.6))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isConvertingLiveToStill)
+                            .accessibilityLabel("将此实况照片安全转为静态")
+                        }
                     } else if item.category == .animated {
                         Text("动图")
                             .font(.system(size: 10, weight: .semibold))
@@ -430,6 +509,19 @@ struct PhotoCardView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.isFavorite ? "取消收藏" : "收藏照片")
+
+                if showQuickAlbumArchive {
+                    Button {
+                        onTapArchiveAlbum()
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(.white)
+                            .glassCircle(size: 42)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("加入相册归档")
+                }
 
                 Button {
                     onTapDelete()
@@ -589,11 +681,12 @@ struct PhotoCardView: View {
 
     private func loadCardImage(targetPixelSize: CGSize) async {
         let currentID = item.id
+        let allowNetwork = !dataSaverMode || allowOneTimeNetwork
         let image = await photoService.requestImage(
             for: item.asset,
             targetSize: targetPixelSize,
             contentMode: .aspectFit,
-            allowNetwork: true
+            allowNetwork: allowNetwork
         )
 
         guard !Task.isCancelled, item.id == currentID else { return }
@@ -601,8 +694,10 @@ struct PhotoCardView: View {
         if let image {
             loadedImage = image
             loadFailed = false
+            failedUnderDataSaver = false
             onImageLoaded(currentID, image)
         } else {
+            failedUnderDataSaver = !allowNetwork
             loadFailed = true
         }
     }
@@ -643,11 +738,13 @@ struct PhotoCardView: View {
         }
 
         isLoadingLivePhoto = true
+        let allowNetwork = !dataSaverMode || allowOneTimeNetwork
         liveTask = Task { @MainActor in
             let maxDim = min(max(UIScreen.main.bounds.height * UIScreen.main.scale * 0.72, 720), 1600)
             let fetched = await photoService.requestLivePhoto(
                 for: asset,
-                targetSize: CGSize(width: maxDim, height: maxDim)
+                targetSize: CGSize(width: maxDim, height: maxDim),
+                allowNetwork: allowNetwork
             )
             guard !Task.isCancelled, item.id == currentID, isTopCard, isLivePlaybackAllowed else {
                 if item.id == currentID {
@@ -656,7 +753,10 @@ struct PhotoCardView: View {
                 return
             }
             isLoadingLivePhoto = false
-            guard let fetched else { return }
+            guard let fetched else {
+                onLivePhotoUnavailable(!allowNetwork)
+                return
+            }
             livePhoto = fetched
             withAnimation(.easeIn(duration: 0.15)) {
                 isShowingLiveOverlay = true

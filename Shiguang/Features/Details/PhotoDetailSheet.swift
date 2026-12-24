@@ -17,6 +17,13 @@ struct PhotoDetailSheet: View {
     @State private var resolvedLocation: ResolvedLocation? = nil
     @State private var isLoadingMetadata: Bool = true
     @State private var isResolvingLocation: Bool = false
+    @State private var isInCloudOnly: Bool? = nil
+    @State private var showAlbumPicker: Bool = false
+    @State private var isConvertingToStill: Bool = false
+    @State private var didConvertToStill: Bool = false
+    @State private var toastMessage: String? = nil
+    @State private var toastIsError: Bool = false
+    @State private var toastTask: Task<Void, Never>? = nil
     @State private var region: MKCoordinateRegion = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 31.2304, longitude: 121.4737),
         span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
@@ -39,6 +46,11 @@ struct PhotoDetailSheet: View {
         self.onOpenSameDay = onOpenSameDay
     }
 
+    private var hasQuickActions: Bool {
+        settingsStore.featureFlags.quickAlbumArchiveEnabled
+            || (item.isLivePhoto && settingsStore.featureFlags.liveToStillEnabled)
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             Color(hex: 0x0E0E13)
@@ -57,8 +69,13 @@ struct PhotoDetailSheet: View {
             .ignoresSafeArea()
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 20) {
                     dateHeroSection
+
+                    if hasQuickActions {
+                        quickActionRow
+                    }
+
                     mediaInfoSection
                     locationSection
                 }
@@ -68,9 +85,36 @@ struct PhotoDetailSheet: View {
             }
 
             bottomPinnedBar
+
+            if let toastMessage = toastMessage {
+                VStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: toastIsError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(toastIsError ? DesignTokens.destructiveRed : DesignTokens.freedLime)
+                        Text(toastMessage)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .glassCapsule()
+                    .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 16)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .allowsHitTesting(false)
+            }
         }
         .task(id: item.id) {
             await loadDetails()
+        }
+        .onDisappear {
+            toastTask?.cancel()
+            toastTask = nil
         }
         .sheet(item: $sameDayTarget) { target in
             SameDayView(date: target.date)
@@ -78,6 +122,13 @@ struct PhotoDetailSheet: View {
                 .environmentObject(statsStore)
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
+        }
+        .sheet(isPresented: $showAlbumPicker) {
+            AlbumPickerSheet(assetIDs: [item.id]) { albumTitle in
+                showToast("已加入「\(albumTitle)」", isError: false)
+            }
+            .environmentObject(settingsStore)
+            .environmentObject(photoService)
         }
     }
 
@@ -93,6 +144,63 @@ struct PhotoDetailSheet: View {
                 .monospacedDigit()
         }
         .padding(.top, 4)
+    }
+
+    private var quickActionRow: some View {
+        HStack(spacing: 10) {
+            if settingsStore.featureFlags.quickAlbumArchiveEnabled {
+                Button {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    showAlbumPicker = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(DesignTokens.accentBlue)
+                        Text("加入相册")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .glassCapsule()
+                }
+                .buttonStyle(.plain)
+            }
+
+            if item.isLivePhoto && settingsStore.featureFlags.liveToStillEnabled {
+                Button {
+                    Task {
+                        await convertLiveToStill()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isConvertingToStill {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: didConvertToStill ? "checkmark.circle.fill" : "livephoto.slash")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(didConvertToStill ? DesignTokens.freedLime : Color(hex: 0xFFD166))
+                        }
+                        Text(didConvertToStill ? "已转静态" : "实况转静态")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .glassCapsule()
+                }
+                .buttonStyle(.plain)
+                .disabled(isConvertingToStill || didConvertToStill)
+                .opacity(didConvertToStill ? 0.72 : 1.0)
+            }
+        }
     }
 
     private var mediaInfoSection: some View {
@@ -144,7 +252,7 @@ struct PhotoDetailSheet: View {
                 if hasAnyExifChip {
                     exifChipRow
                 } else if !isLoadingMetadata && !item.isVideo {
-                    Text("暂无光圈、快门等相机拍摄参数")
+                    Text(settingsStore.featureFlags.dataSaverMode ? "省流量模式下跳过云端 EXIF 下载" : "暂无光圈、快门等相机拍摄参数")
                         .font(.system(size: 12.5))
                         .foregroundColor(DesignTokens.textTertiary)
                 }
@@ -167,6 +275,15 @@ struct PhotoDetailSheet: View {
                         label: "文件大小",
                         value: fileSizeDisplayText
                     )
+
+                    if settingsStore.featureFlags.showICloudBadge, let cloudOnly = isInCloudOnly {
+                        infoRow(
+                            label: "存储位置",
+                            value: cloudOnly ? "iCloud 云端" : "本地可用",
+                            valueColor: cloudOnly ? DesignTokens.accentBlue : DesignTokens.freedLime,
+                            valueIcon: cloudOnly ? "icloud.fill" : "iphone"
+                        )
+                    }
 
                     if item.isVideo || (metadata?.duration ?? 0) > 0 {
                         let duration = metadata?.duration ?? item.duration
@@ -223,7 +340,12 @@ struct PhotoDetailSheet: View {
         )
     }
 
-    private func infoRow(label: String, value: String) -> some View {
+    private func infoRow(
+        label: String,
+        value: String,
+        valueColor: Color = DesignTokens.textPrimary,
+        valueIcon: String? = nil
+    ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             HStack(spacing: 7) {
                 Circle()
@@ -236,13 +358,20 @@ struct PhotoDetailSheet: View {
 
             Spacer(minLength: 8)
 
-            Text(value)
-                .font(.system(size: 13.5, weight: .medium))
-                .monospacedDigit()
-                .foregroundColor(DesignTokens.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .multilineTextAlignment(.trailing)
+            HStack(spacing: 5) {
+                if let valueIcon = valueIcon {
+                    Image(systemName: valueIcon)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(valueColor)
+                }
+                Text(value)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundColor(valueColor)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .multilineTextAlignment(.trailing)
+            }
         }
     }
 
@@ -496,9 +625,52 @@ struct PhotoDetailSheet: View {
         )
     }
 
+    private func convertLiveToStill() async {
+        guard !isConvertingToStill, !didConvertToStill else { return }
+        isConvertingToStill = true
+        defer { isConvertingToStill = false }
+
+        do {
+            let result = try await LiveToStillService.convertToStill(item: item)
+            didConvertToStill = true
+            let savedBytes: Int64? = result.estimatedSavedBytes > 0 ? result.estimatedSavedBytes : nil
+            trashStore.enqueue(item: item, estimatedBytes: savedBytes)
+            HapticService.notification(.success, enabled: settingsStore.hapticsEnabled)
+            if result.estimatedSavedBytes > 0 {
+                showToast("已转为静态（省 \(Formatters.formatBytes(result.estimatedSavedBytes))），原实况已加入待删", isError: false)
+            } else {
+                showToast("已转为静态并保留 EXIF/相册，原实况已加入待删", isError: false)
+            }
+        } catch {
+            HapticService.notification(.error, enabled: settingsStore.hapticsEnabled)
+            showToast("转换失败，请确认原实况图在本地可用", isError: true)
+        }
+    }
+
+    private func showToast(_ message: String, isError: Bool) {
+        toastTask?.cancel()
+        toastIsError = isError
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            toastMessage = message
+        }
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.24)) {
+                toastMessage = nil
+            }
+        }
+    }
+
     private func loadDetails() async {
         isLoadingMetadata = true
         resolvedLocation = nil
+
+        if settingsStore.featureFlags.showICloudBadge {
+            isInCloudOnly = photoService.isAssetInCloudOnly(item.asset)
+        } else {
+            isInCloudOnly = nil
+        }
 
         let initialLocation: CLLocation? = {
             guard let loc = item.asset.location, CLLocationCoordinate2DIsValid(loc.coordinate) else {
@@ -518,9 +690,11 @@ struct PhotoDetailSheet: View {
             isResolvingLocation = false
         }
 
+        let allowNetwork = !settingsStore.featureFlags.dataSaverMode
+
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor in
-                let loaded = await photoService.loadMetadata(for: item)
+                let loaded = await photoService.loadMetadata(for: item, allowNetwork: allowNetwork)
                 guard !Task.isCancelled else { return }
 
                 metadata = loaded

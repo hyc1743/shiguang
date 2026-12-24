@@ -11,6 +11,32 @@ struct StatsView: View {
     @EnvironmentObject private var photoService: PhotoLibraryService
 
     @State private var showSettings: Bool = false
+    @State private var showFeatureCenter: Bool = false
+    @State private var activeTool: ActiveTool? = nil
+
+    private enum ActiveTool: String, Identifiable {
+        case similar
+        case blurry
+        case liveToStill
+        case onThisDay
+
+        var id: String { rawValue }
+    }
+
+    private struct ToolCardDescriptor: Identifiable {
+        let tool: ActiveTool
+        let title: String
+        let subtitle: String
+        let icon: String
+        let accent: Color
+
+        var id: String { tool.id }
+    }
+
+    private let toolColumns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10)
+    ]
 
     init(
         onOpenTrashSummary: @escaping () -> Void,
@@ -18,6 +44,55 @@ struct StatsView: View {
     ) {
         self.onOpenTrashSummary = onOpenTrashSummary
         self.onOpenBatchSize = onOpenBatchSize
+    }
+
+    private var enabledToolCards: [ToolCardDescriptor] {
+        var cards: [ToolCardDescriptor] = []
+        let flags = settingsStore.featureFlags
+        if flags.similarCleanupEnabled {
+            cards.append(
+                ToolCardDescriptor(
+                    tool: .similar,
+                    title: "相似照片 / 连拍",
+                    subtitle: "本地视觉分组对比",
+                    icon: "square.on.square.dashed",
+                    accent: DesignTokens.accentIndigo
+                )
+            )
+        }
+        if flags.blurDetectionEnabled {
+            cards.append(
+                ToolCardDescriptor(
+                    tool: .blurry,
+                    title: "模糊废片筛查",
+                    subtitle: "清晰度与曝光复核",
+                    icon: "camera.metering.center.weighted",
+                    accent: DesignTokens.accentBlue
+                )
+            )
+        }
+        if flags.liveToStillEnabled {
+            cards.append(
+                ToolCardDescriptor(
+                    tool: .liveToStill,
+                    title: "实况转静态",
+                    subtitle: "无损保留元数据瘦身",
+                    icon: "livephoto.slash",
+                    accent: Color(hex: 0xFFD166)
+                )
+            )
+        }
+        // Always include On This Day memories entry
+        cards.append(
+            ToolCardDescriptor(
+                tool: .onThisDay,
+                title: "那年今日",
+                subtitle: "重逢往年同日瞬间",
+                icon: "clock.arrow.circlepath",
+                accent: DesignTokens.freedLime
+            )
+        )
+        return cards
     }
 
     var body: some View {
@@ -51,6 +126,10 @@ struct StatsView: View {
 
                     freedSpaceCard
 
+                    featureCenterCard
+
+                    toolboxSection
+
                     footerNote
                 }
                 .padding(.horizontal, 16)
@@ -64,6 +143,42 @@ struct StatsView: View {
                 .environmentObject(statsStore)
                 .environmentObject(seenStore)
                 .environmentObject(photoService)
+        }
+        .sheet(isPresented: $showFeatureCenter) {
+            FeatureCenterView()
+                .environmentObject(settingsStore)
+                .environmentObject(photoService)
+                .environmentObject(statsStore)
+                .environmentObject(trashStore)
+                .environmentObject(seenStore)
+        }
+        .sheet(item: $activeTool) { tool in
+            switch tool {
+            case .similar:
+                SimilarPhotosView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+            case .blurry:
+                BlurryPhotosView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+            case .liveToStill:
+                LiveToStillView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+            case .onThisDay:
+                SameDayView(isOnThisDayMode: true)
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+            }
         }
     }
 
@@ -201,6 +316,91 @@ struct StatsView: View {
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .strokeBorder(DesignTokens.accentIndigo.opacity(0.32), lineWidth: 0.85)
             )
+        }
+    }
+
+    private var featureCenterCard: some View {
+        Button {
+            HapticService.selection(enabled: settingsStore.hapticsEnabled)
+            showFeatureCenter = true
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(DesignTokens.accentIndigo.opacity(0.2))
+                        .frame(width: 42, height: 42)
+                    Image(systemName: "square.grid.2x2.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(DesignTokens.accentIndigo)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("功能中心")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(DesignTokens.textPrimary)
+                    Text("已开启 \(settingsStore.featureFlags.enabledToolsCount)/4 项整理工具 · 已排除 \(settingsStore.excludedAlbumIDs.count) 个相册")
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(DesignTokens.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+
+                Spacer(minLength: 6)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.6))
+            }
+            .padding(14)
+            .shiguangCard(cornerRadius: 18)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var toolboxSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("整理工具箱")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(DesignTokens.textSecondary)
+                .padding(.leading, 4)
+
+            LazyVGrid(columns: toolColumns, spacing: 10) {
+                ForEach(enabledToolCards) { card in
+                    Button {
+                        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                        activeTool = card.tool
+                    } label: {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(card.accent.opacity(0.18))
+                                    .frame(width: 36, height: 36)
+                                Image(systemName: card.icon)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(card.accent)
+                            }
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(card.title)
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundColor(DesignTokens.textPrimary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                                Text(card.subtitle)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(DesignTokens.textSecondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .shiguangCard(cornerRadius: 18)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
     }
 

@@ -13,9 +13,17 @@ struct SettingsSheet: View {
 
     @State private var showResetSeenAlert: Bool = false
     @State private var showResetStatsAlert: Bool = false
+    @State private var showFeatureCenter: Bool = false
+    @State private var showExcludedAlbums: Bool = false
+    @State private var isUpdatingReminder: Bool = false
+    @State private var showReminderDeniedAlert: Bool = false
+
+    private let batchColumns = [
+        GridItem(.adaptive(minimum: 56), spacing: 6)
+    ]
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0"
     }
 
     var body: some View {
@@ -28,6 +36,7 @@ struct SettingsSheet: View {
 
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 22) {
+                        modularSection
                         batchPaceSection
                         interactionSection
                         gestureGuideSection
@@ -48,6 +57,15 @@ struct SettingsSheet: View {
                 photoService.refreshAuthorizationStatus()
             }
         }
+        .sheet(isPresented: $showFeatureCenter) {
+            FeatureCenterView()
+                .environmentObject(settingsStore)
+                .environmentObject(photoService)
+        }
+        .sheet(isPresented: $showExcludedAlbums) {
+            ExcludedAlbumsSheet()
+                .environmentObject(settingsStore)
+        }
         .alert("重置已回顾记录？", isPresented: $showResetSeenAlert) {
             Button("取消", role: .cancel) {}
             Button("确认重置", role: .destructive) {
@@ -65,6 +83,16 @@ struct SettingsSheet: View {
             }
         } message: {
             Text("将清空查看、删除和释放空间的累计统计，不会影响相册中的任何内容。")
+        }
+        .alert("未获得通知权限", isPresented: $showReminderDeniedAlert) {
+            Button("稍后再说", role: .cancel) {}
+            Button("前往系统设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(url)
+                }
+            }
+        } message: {
+            Text("请在系统设置中开启拾光的通知权限，即可接收每日「那年今日」温和提醒。")
         }
     }
 
@@ -92,6 +120,84 @@ struct SettingsSheet: View {
         .padding(.bottom, 10)
     }
 
+    private var modularSection: some View {
+        sectionContainer(title: "功能模块") {
+            VStack(spacing: 0) {
+                Button {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    showFeatureCenter = true
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(DesignTokens.accentIndigo.opacity(0.2))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "square.grid.2x2.fill")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(DesignTokens.accentIndigo)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("功能中心（开关与模块化配置）")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(DesignTokens.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Text("已开启 \(settingsStore.featureFlags.enabledToolsCount)/4 项整理工具")
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundColor(DesignTokens.textSecondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(DesignTokens.textTertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                divider
+
+                Button {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    showExcludedAlbums = true
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(DesignTokens.accentBlue.opacity(0.2))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "folder.fill.badge.minus")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(DesignTokens.accentBlue)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("排除相册（已排除 \(settingsStore.excludedAlbumIDs.count) 个）")
+                                .font(.system(size: 15, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundColor(DesignTokens.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Text("白名单相册中的照片不会出现在随机回顾中")
+                                .font(.system(size: 12))
+                                .foregroundColor(DesignTokens.textSecondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(DesignTokens.textTertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     private var batchPaceSection: some View {
         sectionContainer(title: "回顾节奏") {
             VStack(alignment: .leading, spacing: 14) {
@@ -99,7 +205,7 @@ struct SettingsSheet: View {
                     Text("照片每组数量")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundColor(DesignTokens.textPrimary)
-                    batchOptionRow(selection: $settingsStore.photoBatchSize)
+                    batchOptionGrid(selection: $settingsStore.photoBatchSize)
                 }
 
                 Rectangle()
@@ -110,15 +216,15 @@ struct SettingsSheet: View {
                     Text("视频每组数量")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundColor(DesignTokens.textPrimary)
-                    batchOptionRow(selection: $settingsStore.videoBatchSize)
+                    batchOptionGrid(selection: $settingsStore.videoBatchSize)
                 }
             }
             .padding(16)
         }
     }
 
-    private func batchOptionRow(selection: Binding<Int>) -> some View {
-        HStack(spacing: 6) {
+    private func batchOptionGrid(selection: Binding<Int>) -> some View {
+        LazyVGrid(columns: batchColumns, spacing: 6) {
             ForEach(BatchSizeOption.allCases) { option in
                 let isSelected = selection.wrappedValue == option.rawValue
                 Button {
@@ -154,7 +260,7 @@ struct SettingsSheet: View {
     }
 
     private var interactionSection: some View {
-        sectionContainer(title: "交互体验") {
+        sectionContainer(title: "交互体验与提醒") {
             VStack(spacing: 0) {
                 toggleRow(title: "触感反馈", icon: "waveform", isOn: $settingsStore.hapticsEnabled)
                 divider
@@ -163,8 +269,98 @@ struct SettingsSheet: View {
                 toggleRow(title: "优先未回顾内容", icon: "sparkles", isOn: $settingsStore.prioritizeUnseen)
                 divider
                 toggleRow(title: "显示手势提示", icon: "hand.draw", isOn: $settingsStore.showGestureHints)
+                divider
+                toggleRow(title: "省流量模式", icon: "icloud.slash.fill", isOn: $settingsStore.featureFlags.dataSaverMode)
+                divider
+                toggleRow(title: "连续无限流", icon: "infinity", isOn: $settingsStore.featureFlags.continuousReviewMode)
+                divider
+                toggleRow(title: "断点续看", icon: "bookmark.fill", isOn: $settingsStore.featureFlags.resumeProgressEnabled)
+                divider
+                Toggle(isOn: reminderToggleBinding) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "bell.badge.fill")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundColor(DesignTokens.accentIndigo)
+                            .frame(width: 24)
+                        Text("那年今日提醒")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(DesignTokens.textPrimary)
+                    }
+                }
+                .tint(DesignTokens.accentIndigo)
+                .disabled(isUpdatingReminder)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                if settingsStore.featureFlags.onThisDayReminderEnabled {
+                    divider
+                    HStack {
+                        Text("每日提醒时间")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(DesignTokens.textSecondary)
+                        Spacer()
+                        DatePicker(
+                            "",
+                            selection: reminderTimeBinding,
+                            displayedComponents: .hourAndMinute
+                        )
+                        .labelsHidden()
+                        .colorScheme(.dark)
+                        .tint(DesignTokens.accentIndigo)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
             }
         }
+    }
+
+    private var reminderToggleBinding: Binding<Bool> {
+        Binding<Bool>(
+            get: { settingsStore.featureFlags.onThisDayReminderEnabled },
+            set: { wantsEnabled in
+                if wantsEnabled {
+                    guard !isUpdatingReminder else { return }
+                    isUpdatingReminder = true
+                    let hour = settingsStore.reminderHour
+                    let minute = settingsStore.reminderMinute
+                    Task {
+                        let granted = await ReminderService.requestAndScheduleDaily(hour: hour, minute: minute)
+                        isUpdatingReminder = false
+                        settingsStore.featureFlags.onThisDayReminderEnabled = granted
+                        if !granted {
+                            showReminderDeniedAlert = true
+                        }
+                    }
+                } else {
+                    ReminderService.cancelDailyReminder()
+                    settingsStore.featureFlags.onThisDayReminderEnabled = false
+                }
+            }
+        )
+    }
+
+    private var reminderTimeBinding: Binding<Date> {
+        Binding<Date>(
+            get: {
+                var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+                comps.hour = settingsStore.reminderHour
+                comps.minute = settingsStore.reminderMinute
+                return Calendar.current.date(from: comps) ?? Date()
+            },
+            set: { newDate in
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: newDate)
+                let hour = min(23, max(0, comps.hour ?? 20))
+                let minute = min(59, max(0, comps.minute ?? 30))
+                settingsStore.reminderHour = hour
+                settingsStore.reminderMinute = minute
+                if settingsStore.featureFlags.onThisDayReminderEnabled {
+                    Task {
+                        try? await ReminderService.scheduleDailyReminder(hour: hour, minute: minute)
+                    }
+                }
+            }
+        )
     }
 
     private func toggleRow(title: String, icon: String, isOn: Binding<Bool>) -> some View {
@@ -359,7 +555,7 @@ struct SettingsSheet: View {
                     Text("100% 本地运行 · 零广告 · 零内购")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(DesignTokens.freedLime)
-                    Text("所有回顾、统计与删除操作均在本机通过系统相册完成，绝不联网上传任何照片或视频。")
+                    Text("所有回顾、分析、统计与删除操作均在本机通过系统相册完成，绝不联网上传任何照片或视频。")
                         .font(.system(size: 12.5))
                         .foregroundColor(DesignTokens.textSecondary)
                         .lineSpacing(2)

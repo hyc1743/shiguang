@@ -13,6 +13,7 @@ final class PhotoLibraryService: ObservableObject {
 
     private let imageManager = PHCachingImageManager()
     private let fileSizeCache = FileSizeCache()
+    private let cloudAvailabilityCache = CloudAvailabilityCache()
     private nonisolated let changeObserverProxy = PhotoLibraryChangeProxy()
     private var isObservingChanges = false
     private var revisionDebounceTask: Task<Void, Never>?
@@ -34,6 +35,7 @@ final class PhotoLibraryService: ObservableObject {
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard let self, !Task.isCancelled else { return }
             self.revisionDebounceTask = nil
+            self.cloudAvailabilityCache.removeAll()
             self.libraryRevision += 1
         }
     }
@@ -139,6 +141,85 @@ final class PhotoLibraryService: ObservableObject {
         return (start, end)
     }
 
+    nonisolated static func isLikelyScreenRecording(
+        filename: String?,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        hasLensMetadata: Bool
+    ) -> Bool {
+        if let rawName = filename?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawName.isEmpty {
+            let keywords = [
+                "rpreplay_",
+                "replaykit",
+                "screenrecording",
+                "screen_recording",
+                "screen record",
+                "屏幕录制",
+                "录屏"
+            ]
+            if keywords.contains(where: { rawName.contains($0) }) {
+                return true
+            }
+        }
+
+        if !hasLensMetadata && pixelWidth > 0 && pixelHeight > 0 {
+            let longSide = Double(max(pixelWidth, pixelHeight))
+            let shortSide = Double(min(pixelWidth, pixelHeight))
+            let ratio = longSide / shortSide
+            if ratio.isFinite, ratio >= 2.08, ratio <= 2.22, shortSide >= 700, shortSide <= 1_400 {
+                return true
+            }
+        }
+        return false
+    }
+
+    func isScreenRecording(_ asset: PHAsset) -> Bool {
+        guard asset.mediaType == .video else { return false }
+        let resources = PHAssetResource.assetResources(for: asset)
+        let videoResource = resources.first(where: { $0.type == .fullSizeVideo })
+            ?? resources.first(where: { $0.type == .video })
+        return Self.isLikelyScreenRecording(
+            filename: videoResource?.originalFilename,
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight,
+            hasLensMetadata: false
+        )
+    }
+
+    func isAssetInCloudOnly(_ asset: PHAsset) -> Bool {
+        let id = asset.localIdentifier
+        if let cached = cloudAvailabilityCache.value(for: id) {
+            return cached
+        }
+
+        let resources = PHAssetResource.assetResources(for: asset)
+        let primary: PHAssetResource?
+        if asset.mediaType == .video {
+            primary = resources.first(where: { $0.type == .fullSizeVideo })
+                ?? resources.first(where: { $0.type == .video })
+                ?? resources.first
+        } else {
+            primary = resources.first(where: { $0.type == .fullSizePhoto })
+                ?? resources.first(where: { $0.type == .photo })
+                ?? resources.first
+        }
+
+        let selector = NSSelectorFromString("locallyAvailable")
+        var isCloudOnly = false
+        if let primary, primary.responds(to: selector),
+           let rawValue = primary.value(forKey: "locallyAvailable") {
+            if let boolValue = rawValue as? Bool {
+                isCloudOnly = !boolValue
+            } else if let number = rawValue as? NSNumber {
+                isCloudOnly = !number.boolValue
+            }
+        }
+
+        cloudAvailabilityCache.setValue(isCloudOnly, for: id)
+        return isCloudOnly
+    }
+
     // MARK: - Fetching
 
     func fetchAssets(in category: MediaCategory) -> [PHAsset] {
@@ -168,24 +249,59 @@ final class PhotoLibraryService: ObservableObject {
         size: Int,
         seenIDs: Set<String>,
         prioritizeUnseen: Bool,
-        excluding: Set<String> = []
+        excluding: Set<String> = [],
+        scope: ReviewScope = .all,
+        sortMode: PhotoSortMode = .random,
+        excludeFavorites: Bool = false,
+        excludedAssetIDs: Set<String> = []
     ) -> [MediaItem] {
-        guard size > 0 else { return [] }
-        let rawAssets = fetchAssets(in: category)
-        let candidateAssets: [PHAsset]
-        if excluding.isEmpty {
-            candidateAssets = rawAssets
+        guard size > 0, authorizationState.canReadAssets else { return [] }
+
+        let rawAssets: [PHAsset]
+        if scope.isAll {
+            rawAssets = fetchAssets(in: category)
         } else {
-            candidateAssets = rawAssets.filter { !excluding.contains($0.localIdentifier) }
+            rawAssets = fetchRawAssets(inScope: scope, category: category)
         }
 
-        let sampled = Self.selectRandomSample(
-            from: candidateAssets,
-            id: { $0.localIdentifier },
-            size: size,
-            seenIDs: seenIDs,
-            prioritizeUnseen: prioritizeUnseen
-        )
+        let filtered = rawAssets.filter { asset in
+            let id = asset.localIdentifier
+            if !excluding.isEmpty && excluding.contains(id) { return false }
+            if !excludedAssetIDs.isEmpty && excludedAssetIDs.contains(id) { return false }
+            if excludeFavorites && asset.isFavorite { return false }
+            return true
+        }
+
+        let sampled: [PHAsset]
+        switch sortMode {
+        case .random:
+            sampled = Self.selectRandomSample(
+                from: filtered,
+                id: { $0.localIdentifier },
+                size: size,
+                seenIDs: seenIDs,
+                prioritizeUnseen: prioritizeUnseen
+            )
+        case .newest:
+            let sorted = filtered.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+            sampled = Self.takeOrdered(from: sorted, size: size, seenIDs: seenIDs, prioritizeUnseen: prioritizeUnseen)
+        case .oldest:
+            let sorted = filtered.sorted { ($0.creationDate ?? .distantFuture) < ($1.creationDate ?? .distantFuture) }
+            sampled = Self.takeOrdered(from: sorted, size: size, seenIDs: seenIDs, prioritizeUnseen: prioritizeUnseen)
+        case .largest:
+            // Bound synchronous size inspection to the newest 600 candidates to avoid UI hitches on huge libraries.
+            let pool = Array(
+                filtered
+                    .sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+                    .prefix(600)
+            )
+            let sized = pool.map { asset -> (PHAsset, Int64) in
+                let bytes = cachedOrSyncEstimatedBytes(for: asset)
+                return (asset, bytes)
+            }
+            let sorted = sized.sorted { $0.1 > $1.1 }.map(\.0)
+            sampled = Self.takeOrdered(from: sorted, size: size, seenIDs: seenIDs, prioritizeUnseen: prioritizeUnseen)
+        }
 
         return sampled.map { asset in
             MediaItem(
@@ -194,6 +310,348 @@ final class PhotoLibraryService: ObservableObject {
                 estimatedBytes: fileSizeCache.value(for: asset.localIdentifier) ?? 0
             )
         }
+    }
+
+    func sampleVideoBatch(
+        size: Int,
+        seenIDs: Set<String>,
+        prioritizeUnseen: Bool,
+        excluding: Set<String> = [],
+        scope: ReviewScope = .all,
+        filterMode: VideoFilterMode = .all,
+        sortMode: VideoSortMode = .random,
+        excludeFavorites: Bool = false,
+        excludedAssetIDs: Set<String> = []
+    ) -> [MediaItem] {
+        guard size > 0, authorizationState.canReadAssets else { return [] }
+
+        let rawAssets: [PHAsset]
+        if scope.isAll {
+            rawAssets = fetchAssets(in: .videos)
+        } else {
+            rawAssets = fetchRawAssets(inScope: scope, category: .videos)
+        }
+
+        let filtered = rawAssets.filter { asset in
+            let id = asset.localIdentifier
+            if !excluding.isEmpty && excluding.contains(id) { return false }
+            if !excludedAssetIDs.isEmpty && excludedAssetIDs.contains(id) { return false }
+            if excludeFavorites && asset.isFavorite { return false }
+
+            switch filterMode {
+            case .all:
+                return true
+            case .screenRecording:
+                return isScreenRecording(asset)
+            case .longVideo:
+                return asset.duration.isFinite && asset.duration >= 60
+            }
+        }
+
+        let sampled: [PHAsset]
+        switch sortMode {
+        case .random:
+            sampled = Self.selectRandomSample(
+                from: filtered,
+                id: { $0.localIdentifier },
+                size: size,
+                seenIDs: seenIDs,
+                prioritizeUnseen: prioritizeUnseen
+            )
+        case .newest:
+            let sorted = filtered.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+            sampled = Self.takeOrdered(from: sorted, size: size, seenIDs: seenIDs, prioritizeUnseen: prioritizeUnseen)
+        case .longest:
+            let sorted = filtered.sorted { lhs, rhs in
+                let left = lhs.duration.isFinite ? lhs.duration : 0
+                let right = rhs.duration.isFinite ? rhs.duration : 0
+                return left > right
+            }
+            sampled = Self.takeOrdered(from: sorted, size: size, seenIDs: seenIDs, prioritizeUnseen: prioritizeUnseen)
+        case .largest:
+            let pool = Array(
+                filtered
+                    .sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+                    .prefix(600)
+            )
+            let sized = pool.map { asset -> (PHAsset, Int64) in
+                let bytes = cachedOrSyncEstimatedBytes(for: asset)
+                return (asset, bytes)
+            }
+            let sorted = sized.sorted { $0.1 > $1.1 }.map(\.0)
+            sampled = Self.takeOrdered(from: sorted, size: size, seenIDs: seenIDs, prioritizeUnseen: prioritizeUnseen)
+        }
+
+        return sampled.map { asset in
+            MediaItem(
+                asset: asset,
+                category: .videos,
+                estimatedBytes: fileSizeCache.value(for: asset.localIdentifier) ?? 0
+            )
+        }
+    }
+
+    func fetchAvailableMonths(isVideo: Bool) -> [MonthBucket] {
+        guard authorizationState.canReadAssets else { return [] }
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "creationDate != nil")
+        let result = PHAsset.fetchAssets(with: isVideo ? .video : .image, options: options)
+
+        let calendar = Calendar.current
+        var counts: [Int: Int] = [:]
+        result.enumerateObjects { asset, _, _ in
+            guard let date = asset.creationDate else { return }
+            let comps = calendar.dateComponents([.year, .month], from: date)
+            guard let year = comps.year, let month = comps.month, (1...12).contains(month) else { return }
+            let key = year * 100 + month
+            counts[key, default: 0] += 1
+        }
+
+        return counts.keys.sorted(by: >).compactMap { key in
+            guard let count = counts[key] else { return nil }
+            let year = key / 100
+            let month = key % 100
+            return MonthBucket(year: year, month: month, count: count)
+        }
+    }
+
+    func fetchAssets(inScope scope: ReviewScope, isVideo: Bool, limit: Int? = nil) -> [MediaItem] {
+        guard authorizationState.canReadAssets else { return [] }
+        let category: MediaCategory = isVideo ? .videos : .photos
+        var assets = fetchRawAssets(inScope: scope, category: category, includeScreenshotsForPhotos: !isVideo, fetchLimit: limit)
+        if let limit, limit > 0, assets.count > limit {
+            assets = Array(assets.prefix(limit))
+        }
+        let cache = fileSizeCache
+        return assets.map { asset in
+            MediaItem(
+                asset: asset,
+                category: Self.inferCategory(for: asset),
+                estimatedBytes: cache.value(for: asset.localIdentifier) ?? 0
+            )
+        }
+    }
+
+    func fetchOnThisDayHistory(referenceDate: Date = Date()) -> [MediaItem] {
+        guard authorizationState.canReadAssets else { return [] }
+        let calendar = Calendar.current
+        let refComps = calendar.dateComponents([.year, .month, .day], from: referenceDate)
+        guard let refYear = refComps.year,
+              let refMonth = refComps.month,
+              let refDay = refComps.day else {
+            return []
+        }
+
+        var startOfYearComps = DateComponents()
+        startOfYearComps.year = refYear
+        startOfYearComps.month = 1
+        startOfYearComps.day = 1
+        guard let startOfCurrentYear = calendar.date(from: startOfYearComps) else { return [] }
+
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(
+            format: "creationDate < %@ AND (mediaType == %d OR mediaType == %d)",
+            startOfCurrentYear as NSDate,
+            PHAssetMediaType.image.rawValue,
+            PHAssetMediaType.video.rawValue
+        )
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+
+        let result = PHAsset.fetchAssets(with: options)
+        var matches: [(year: Int, date: Date, asset: PHAsset)] = []
+        result.enumerateObjects { asset, _, _ in
+            guard let date = asset.creationDate else { return }
+            let comps = calendar.dateComponents([.year, .month, .day], from: date)
+            if let year = comps.year, year < refYear, comps.month == refMonth, comps.day == refDay {
+                matches.append((year, date, asset))
+            }
+        }
+
+        matches.sort { lhs, rhs in
+            if lhs.year != rhs.year {
+                return lhs.year > rhs.year
+            }
+            return lhs.date < rhs.date
+        }
+
+        let cache = fileSizeCache
+        return matches.map { entry in
+            MediaItem(
+                asset: entry.asset,
+                category: Self.inferCategory(for: entry.asset),
+                estimatedBytes: cache.value(for: entry.asset.localIdentifier) ?? 0
+            )
+        }
+    }
+
+    func fetchLivePhotoCandidates(
+        scope: ReviewScope = .all,
+        excludedAssetIDs: Set<String> = []
+    ) -> [MediaItem] {
+        guard authorizationState.canReadAssets else { return [] }
+        let rawAssets: [PHAsset]
+        if scope.isAll {
+            rawAssets = fetchAssets(in: .livePhotos)
+        } else {
+            rawAssets = fetchRawAssets(inScope: scope, category: .livePhotos)
+        }
+
+        let cache = fileSizeCache
+        return rawAssets.compactMap { asset in
+            guard asset.mediaSubtypes.contains(.photoLive) else { return nil }
+            if !excludedAssetIDs.isEmpty && excludedAssetIDs.contains(asset.localIdentifier) {
+                return nil
+            }
+            return MediaItem(
+                asset: asset,
+                category: .livePhotos,
+                estimatedBytes: cache.value(for: asset.localIdentifier) ?? 0
+            )
+        }
+    }
+
+    func estimateLivePhotoSavings(for asset: PHAsset) async -> (photoBytes: Int64, videoBytes: Int64) {
+        let id = asset.localIdentifier
+        let pair = await Task.detached(priority: .utility) { () -> (Int64, Int64) in
+            let resources = PHAssetResource.assetResources(for: asset)
+            return Self.computeLivePhotoResourceBytes(from: resources)
+        }.value
+
+        let combined = pair.0 + pair.1
+        if combined > 0 {
+            fileSizeCache.setValue(combined, for: id)
+        }
+        return pair
+    }
+
+    private func cachedOrSyncEstimatedBytes(for asset: PHAsset) -> Int64 {
+        let id = asset.localIdentifier
+        if let cached = fileSizeCache.value(for: id) {
+            return cached
+        }
+        let resources = PHAssetResource.assetResources(for: asset)
+        let bytes = Self.computeEstimatedBytes(from: resources, isVideo: asset.mediaType == .video)
+        if bytes > 0 {
+            fileSizeCache.setValue(bytes, for: id)
+        }
+        return bytes
+    }
+
+    private static func takeOrdered(
+        from sorted: [PHAsset],
+        size: Int,
+        seenIDs: Set<String>,
+        prioritizeUnseen: Bool
+    ) -> [PHAsset] {
+        guard size > 0, !sorted.isEmpty else { return [] }
+        if !prioritizeUnseen || seenIDs.isEmpty {
+            return Array(sorted.prefix(size))
+        }
+        var unseen: [PHAsset] = []
+        var seen: [PHAsset] = []
+        unseen.reserveCapacity(sorted.count)
+        for asset in sorted {
+            if seenIDs.contains(asset.localIdentifier) {
+                seen.append(asset)
+            } else {
+                unseen.append(asset)
+            }
+        }
+        return Array((unseen + seen).prefix(size))
+    }
+
+    private func fetchRawAssets(
+        inScope scope: ReviewScope,
+        category: MediaCategory,
+        includeScreenshotsForPhotos: Bool = false,
+        fetchLimit: Int? = nil
+    ) -> [PHAsset] {
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        if let fetchLimit, fetchLimit > 0 {
+            options.fetchLimit = fetchLimit
+        }
+
+        let targetMediaType: PHAssetMediaType = category.isVideo ? .video : .image
+
+        let result: PHFetchResult<PHAsset>
+        switch scope {
+        case .all:
+            options.predicate = NSPredicate(format: "mediaType == %d", targetMediaType.rawValue)
+            result = PHAsset.fetchAssets(with: targetMediaType, options: options)
+
+        case let .month(year, month):
+            guard (1...12).contains(month) else { return [] }
+            let calendar = Calendar.current
+            var startComps = DateComponents()
+            startComps.year = year
+            startComps.month = month
+            startComps.day = 1
+            guard let startDate = calendar.date(from: startComps),
+                  let endDate = calendar.date(byAdding: .month, value: 1, to: startDate) else {
+                return []
+            }
+            options.predicate = NSPredicate(
+                format: "creationDate >= %@ AND creationDate < %@ AND mediaType == %d",
+                startDate as NSDate,
+                endDate as NSDate,
+                targetMediaType.rawValue
+            )
+            result = PHAsset.fetchAssets(with: targetMediaType, options: options)
+
+        case let .album(id, _):
+            guard let collection = PHAssetCollection.fetchAssetCollections(
+                withLocalIdentifiers: [id],
+                options: nil
+            ).firstObject else {
+                return []
+            }
+            options.predicate = NSPredicate(format: "mediaType == %d", targetMediaType.rawValue)
+            result = PHAsset.fetchAssets(in: collection, options: options)
+        }
+
+        let animatedIDs: Set<String>
+        if category == .animated {
+            animatedIDs = Set(fetchAssets(in: .animated).map(\.localIdentifier))
+        } else {
+            animatedIDs = []
+        }
+
+        var assets: [PHAsset] = []
+        assets.reserveCapacity(result.count)
+        result.enumerateObjects { asset, _, _ in
+            switch category {
+            case .photos:
+                if includeScreenshotsForPhotos || !asset.mediaSubtypes.contains(.photoScreenshot) {
+                    assets.append(asset)
+                }
+            case .screenshots:
+                if asset.mediaSubtypes.contains(.photoScreenshot) {
+                    assets.append(asset)
+                }
+            case .livePhotos:
+                if asset.mediaSubtypes.contains(.photoLive) {
+                    assets.append(asset)
+                }
+            case .selfies:
+                if !asset.mediaSubtypes.contains(.photoScreenshot) {
+                    assets.append(asset)
+                }
+            case .animated:
+                if animatedIDs.contains(asset.localIdentifier) {
+                    assets.append(asset)
+                }
+            case .videos:
+                assets.append(asset)
+            }
+        }
+
+        // For selfies within a scoped album/month, intersect with smartAlbumSelfPortraits when possible.
+        if category == .selfies && !assets.isEmpty {
+            let selfieIDs = Set(fetchAssets(in: .selfies).map(\.localIdentifier))
+            assets = assets.filter { selfieIDs.contains($0.localIdentifier) }
+        }
+        return assets
     }
 
     func fetchMediaItems(byLocalIdentifiers ids: [String]) -> [MediaItem] {
@@ -396,12 +854,16 @@ final class PhotoLibraryService: ObservableObject {
         }
     }
 
-    func requestLivePhoto(for asset: PHAsset, targetSize: CGSize) async -> PHLivePhoto? {
+    func requestLivePhoto(
+        for asset: PHAsset,
+        targetSize: CGSize,
+        allowNetwork: Bool = true
+    ) async -> PHLivePhoto? {
         guard !Task.isCancelled, asset.mediaSubtypes.contains(.photoLive) else { return nil }
         let safeSize = Self.sanitizedTargetSize(targetSize)
         let options = PHLivePhotoRequestOptions()
         options.deliveryMode = .highQualityFormat
-        options.isNetworkAccessAllowed = true
+        options.isNetworkAccessAllowed = allowNetwork
         let manager = imageManager
         let cancellation = ImageRequestCancellation(manager: manager)
         let once = ResumeOnce<PHLivePhoto?>()
@@ -436,12 +898,12 @@ final class PhotoLibraryService: ObservableObject {
         }
     }
 
-    func requestPlayerItem(for asset: PHAsset) async -> AVPlayerItem? {
+    func requestPlayerItem(for asset: PHAsset, allowNetwork: Bool = true) async -> AVPlayerItem? {
         guard !Task.isCancelled, asset.mediaType == .video else { return nil }
         let options = PHVideoRequestOptions()
         options.deliveryMode = .automatic
         options.version = .current
-        options.isNetworkAccessAllowed = true
+        options.isNetworkAccessAllowed = allowNetwork
         let manager = imageManager
         let cancellation = ImageRequestCancellation(manager: manager)
         let once = ResumeOnce<AVPlayerItem?>()
@@ -719,7 +1181,36 @@ final class PhotoLibraryService: ObservableObject {
         return resources.lazy.map(bytes(for:)).first(where: { $0 > 0 }) ?? 0
     }
 
-    func loadMetadata(for item: MediaItem) async -> PhotoMetadata {
+    private nonisolated static func computeLivePhotoResourceBytes(
+        from resources: [PHAssetResource]
+    ) -> (photoBytes: Int64, videoBytes: Int64) {
+        func bytes(for resource: PHAssetResource) -> Int64 {
+            let selector = NSSelectorFromString("fileSize")
+            guard resource.responds(to: selector),
+                  let rawValue = resource.value(forKey: "fileSize") else {
+                return 0
+            }
+            if let int64Value = rawValue as? Int64 {
+                return max(0, int64Value)
+            }
+            if let number = rawValue as? NSNumber {
+                return max(0, number.int64Value)
+            }
+            return 0
+        }
+
+        let photoResource = resources.first(where: { $0.type == .fullSizePhoto })
+            ?? resources.first(where: { $0.type == .photo })
+            ?? resources.first(where: { $0.type == .alternatePhoto })
+        let videoResource = resources.first(where: { $0.type == .fullSizePairedVideo })
+            ?? resources.first(where: { $0.type == .pairedVideo })
+
+        let photoBytes = photoResource.map(bytes(for:)) ?? 0
+        let videoBytes = videoResource.map(bytes(for:)) ?? 0
+        return (photoBytes, videoBytes)
+    }
+
+    func loadMetadata(for item: MediaItem, allowNetwork: Bool = true) async -> PhotoMetadata {
         let asset = item.asset
         async let sizeTask = estimateFileSize(for: asset)
         async let fileNameTask = Self.resolveOriginalFilename(for: asset)
@@ -728,7 +1219,7 @@ final class PhotoLibraryService: ObservableObject {
         if item.isVideo {
             exif = .empty
         } else {
-            let data = await requestImageData(for: asset)
+            let data = await requestImageData(for: asset, allowNetwork: allowNetwork)
             exif = await Task.detached(priority: .utility) {
                 Self.extractExif(from: data)
             }.value
@@ -771,12 +1262,12 @@ final class PhotoLibraryService: ObservableObject {
         )
     }
 
-    private func requestImageData(for asset: PHAsset) async -> Data? {
+    private func requestImageData(for asset: PHAsset, allowNetwork: Bool) async -> Data? {
         guard !Task.isCancelled else { return nil }
         let options = PHImageRequestOptions()
         options.deliveryMode = .highQualityFormat
         options.version = .current
-        options.isNetworkAccessAllowed = true
+        options.isNetworkAccessAllowed = allowNetwork
         let manager = imageManager
         let cancellation = ImageRequestCancellation(manager: manager)
         let once = ResumeOnce<Data?>()
@@ -952,7 +1443,7 @@ private struct ExtractedExif: Sendable {
     )
 }
 
-private final class ResumeOnce<T>: @unchecked Sendable {
+final class ResumeOnce<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<T, Never>?
     private var hasPendingResult = false
@@ -991,7 +1482,7 @@ private final class ResumeOnce<T>: @unchecked Sendable {
     }
 }
 
-private final class ImageRequestCancellation: @unchecked Sendable {
+final class ImageRequestCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private weak var manager: PHImageManager?
     private var requestID: PHImageRequestID?
@@ -1026,7 +1517,7 @@ private final class ImageRequestCancellation: @unchecked Sendable {
     }
 }
 
-private final class AssetResourceCancellation: @unchecked Sendable {
+final class AssetResourceCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var requestID: PHAssetResourceDataRequestID?
     private var isCancelled = false
@@ -1051,6 +1542,29 @@ private final class AssetResourceCancellation: @unchecked Sendable {
         if let id {
             PHAssetResourceManager.default().cancelDataRequest(id)
         }
+    }
+}
+
+private final class CloudAvailabilityCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Bool] = [:]
+
+    func value(for key: String) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[key]
+    }
+
+    func setValue(_ value: Bool, for key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage[key] = value
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeAll()
     }
 }
 

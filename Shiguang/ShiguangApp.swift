@@ -1,4 +1,35 @@
 import SwiftUI
+import UserNotifications
+
+extension Notification.Name {
+    static let shiguangOpenOnThisDay = Notification.Name("shiguang.openOnThisDay")
+}
+
+final class AppNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = AppNotificationDelegate()
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let link = response.notification.request.content.userInfo["deepLink"] as? String
+        if link == "shiguang://onthisday" {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .shiguangOpenOnThisDay, object: nil)
+            }
+        }
+        completionHandler()
+    }
+}
 
 @main
 struct ShiguangApp: App {
@@ -7,9 +38,11 @@ struct ShiguangApp: App {
     @StateObject private var statsStore = StatsStore()
     @StateObject private var seenStore = SeenHistoryStore()
     @StateObject private var trashStore = PendingTrashStore()
+    @StateObject private var resumeStore = ResumeSessionStore()
 
     init() {
         AudioSessionService.configureAmbient()
+        UNUserNotificationCenter.current().delegate = AppNotificationDelegate.shared
     }
 
     var body: some Scene {
@@ -20,6 +53,7 @@ struct ShiguangApp: App {
                 .environmentObject(statsStore)
                 .environmentObject(seenStore)
                 .environmentObject(trashStore)
+                .environmentObject(resumeStore)
                 .preferredColorScheme(.dark)
         }
     }

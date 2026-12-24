@@ -4,6 +4,7 @@ struct CategoryMenuButton: View {
     let selectedCategory: MediaCategory
     let onSelectCategory: (MediaCategory) -> Void
     let onOpenBatchSize: () -> Void
+    var onOpenScopeFilter: (() -> Void)? = nil
 
     var body: some View {
         Menu {
@@ -21,6 +22,14 @@ struct CategoryMenuButton: View {
             }
 
             Divider()
+
+            if let onOpenScopeFilter {
+                Button {
+                    onOpenScopeFilter()
+                } label: {
+                    Label("筛选与排序", systemImage: "line.3.horizontal.decrease.circle")
+                }
+            }
 
             Button {
                 onOpenBatchSize()
