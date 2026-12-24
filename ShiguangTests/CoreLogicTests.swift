@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import ImageIO
 import XCTest
 @testable import Shiguang
 
@@ -490,7 +491,13 @@ final class CoreLogicTests: XCTestCase {
         let emptyData = Data("{}".utf8)
         let decodedEmpty = try JSONDecoder().decode(FeatureFlags.self, from: emptyData)
         XCTAssertEqual(decodedEmpty, FeatureFlags())
-        XCTAssertEqual(decodedEmpty.enabledToolsCount, 4)
+        XCTAssertEqual(decodedEmpty.enabledToolsCount, 9)
+        XCTAssertTrue(decodedEmpty.mediaCompressionEnabled)
+        XCTAssertFalse(decodedEmpty.privacyShareEnabled)
+        XCTAssertTrue(decodedEmpty.screenshotSmartScanEnabled)
+        XCTAssertTrue(decodedEmpty.footprintMapEnabled)
+        XCTAssertTrue(decodedEmpty.bookmarkEnabled)
+        XCTAssertTrue(decodedEmpty.landscapeViewerEnabled)
 
         let partialData = Data(#"{"dataSaverMode": true, "blurDetectionEnabled": false, "liveToStillEnabled": false}"#.utf8)
         let decodedPartial = try JSONDecoder().decode(FeatureFlags.self, from: partialData)
@@ -501,7 +508,7 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(decodedPartial.quickAlbumArchiveEnabled)
         XCTAssertTrue(decodedPartial.resumeProgressEnabled)
         XCTAssertFalse(decodedPartial.excludeFavorites)
-        XCTAssertEqual(decodedPartial.enabledToolsCount, 2)
+        XCTAssertEqual(decodedPartial.enabledToolsCount, 7)
     }
 
     func testBatchSizeOptionIncludesLargeBatches() {
@@ -729,7 +736,7 @@ final class CoreLogicTests: XCTestCase {
         let legacyFlags = try JSONDecoder().decode(FeatureFlags.self, from: legacyJSON)
         XCTAssertTrue(legacyFlags.flightModeEnabled)
         XCTAssertTrue(legacyFlags.dataSaverMode)
-        XCTAssertEqual(legacyFlags.enabledToolsCount, 4)
+        XCTAssertEqual(legacyFlags.enabledToolsCount, 9)
 
         let disabledJSON = Data(#"{"flightModeEnabled": false}"#.utf8)
         let disabledFlags = try JSONDecoder().decode(FeatureFlags.self, from: disabledJSON)
@@ -942,5 +949,142 @@ final class CoreLogicTests: XCTestCase {
             FlightPackService.remainingBudgetBytes(budgetBytes: 500_000_000, currentBytes: 750_000_000),
             0
         )
+    }
+
+    // MARK: - v2.2.0 Market-Gap Suite Tests
+
+    @MainActor
+    func testBookmarkStoreLifecycleAndPersistence() {
+        let store = BookmarkStore(defaults: testDefaults)
+        XCTAssertEqual(store.count, 0)
+
+        store.add("b1")
+        store.add(["b1", "b2", "b3", ""])
+        XCTAssertEqual(store.count, 3)
+        XCTAssertTrue(store.contains("b2"))
+
+        store.toggle("b2")
+        XCTAssertFalse(store.contains("b2"))
+        store.toggle("b4")
+        XCTAssertTrue(store.contains("b4"))
+
+        let reloaded = BookmarkStore(defaults: testDefaults)
+        XCTAssertEqual(reloaded.bookmarkedIDs, Set(["b1", "b3", "b4"]))
+
+        reloaded.remove("b1")
+        XCTAssertEqual(reloaded.count, 2)
+
+        reloaded.clear()
+        XCTAssertEqual(reloaded.count, 0)
+        XCTAssertTrue(BookmarkStore(defaults: testDefaults).bookmarkedIDs.isEmpty)
+    }
+
+    func testScreenshotClassifierServiceClassify() {
+        XCTAssertEqual(ScreenshotClassifierService.classify(recognizedText: "普通文字", hasBarcode: true), .qrCode)
+        XCTAssertEqual(ScreenshotClassifierService.classify(recognizedText: "请使用微信扫一扫二维码", hasBarcode: false), .qrCode)
+        XCTAssertEqual(ScreenshotClassifierService.classify(recognizedText: "实付 ¥128.50 订单已完成", hasBarcode: false), .receipt)
+        XCTAssertEqual(ScreenshotClassifierService.classify(recognizedText: "微信群聊：晚上吃饭吗", hasBarcode: false), .chat)
+        XCTAssertEqual(ScreenshotClassifierService.classify(recognizedText: "https://example.com/article", hasBarcode: false), .document)
+        XCTAssertEqual(ScreenshotClassifierService.classify(recognizedText: String(repeating: "文", count: 130), hasBarcode: false), .document)
+        XCTAssertEqual(ScreenshotClassifierService.classify(recognizedText: "天气晴朗", hasBarcode: false), .other)
+        XCTAssertEqual(ScreenshotClassifierService.classify(recognizedText: "", hasBarcode: false), .other)
+    }
+
+    func testFootprintServiceClusterLocations() {
+        let points: [(id: String, lat: Double, lon: Double)] = [
+            ("a1", 31.23, 121.47),
+            ("a2", 31.24, 121.48),
+            ("b1", 39.90, 116.40),
+            ("bad1", .nan, 116.40),
+            ("bad2", 120.0, 200.0),
+            ("", 39.90, 116.40)
+        ]
+
+        let clusters = FootprintService.clusterLocations(points: points, cellDegrees: 0.25)
+        XCTAssertEqual(clusters.count, 2)
+        XCTAssertEqual(clusters[0].count, 2)
+        XCTAssertEqual(Set(clusters[0].assetIDs), Set(["a1", "a2"]))
+        XCTAssertEqual(clusters[1].count, 1)
+        XCTAssertEqual(clusters[1].assetIDs, ["b1"])
+
+        XCTAssertTrue(FootprintService.clusterLocations(points: points, cellDegrees: 0).isEmpty)
+        XCTAssertTrue(FootprintService.clusterLocations(points: points, cellDegrees: .nan).isEmpty)
+    }
+
+    func testComputeMonthlyProgress() {
+        let buckets = [
+            MonthBucket(year: 2026, month: 12, count: 3),
+            MonthBucket(year: 2026, month: 11, count: 2),
+            MonthBucket(year: 2026, month: 10, count: 0)
+        ]
+        let byMonth: [String: [String]] = [
+            "2026-12": ["p1", "p2", "p3"],
+            "2026-11": ["p4", "p5"],
+            "2026-10": []
+        ]
+        let seen: Set<String> = ["p1", "p4", "p5"]
+
+        let progress = PhotoLibraryService.computeMonthlyProgress(
+            monthBuckets: buckets,
+            assetIDsByMonth: byMonth,
+            seenIDs: seen
+        )
+        XCTAssertEqual(progress.count, 3)
+
+        XCTAssertEqual(progress[0].id, "2026-12")
+        XCTAssertEqual(progress[0].reviewedCount, 1)
+        XCTAssertEqual(progress[0].fraction, 1.0 / 3.0, accuracy: 0.0001)
+        XCTAssertFalse(progress[0].isComplete)
+
+        XCTAssertEqual(progress[1].id, "2026-11")
+        XCTAssertEqual(progress[1].reviewedCount, 2)
+        XCTAssertEqual(progress[1].fraction, 1.0, accuracy: 0.0001)
+        XCTAssertTrue(progress[1].isComplete)
+
+        XCTAssertEqual(progress[2].id, "2026-10")
+        XCTAssertEqual(progress[2].fraction, 0.0, accuracy: 0.0001)
+        XCTAssertFalse(progress[2].isComplete)
+    }
+
+    func testPrivacyShareStrippedImageProperties() {
+        let raw: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyDPIWidth: 72,
+            kCGImagePropertyDPIHeight: 72,
+            kCGImagePropertyColorModel: "RGB",
+            kCGImagePropertyProfileName: "Display P3",
+            kCGImagePropertyPixelWidth: 4032,
+            kCGImagePropertyPixelHeight: 3024,
+            kCGImagePropertyGPSDictionary: ["Latitude": 31.23],
+            kCGImagePropertyTIFFDictionary: ["Model": "iPhone 16 Pro"],
+            kCGImagePropertyExifDictionary: ["DateTimeOriginal": "2026:12:24 10:00:00"],
+            kCGImagePropertyIPTCDictionary: ["Caption/Abstract": "secret"],
+            kCGImagePropertyMakerAppleDictionary: ["1": 42]
+        ]
+
+        let stripped = PrivacyShareService.strippedImageProperties(from: raw)
+        XCTAssertEqual(stripped[kCGImagePropertyOrientation] as? Int, 6)
+        XCTAssertEqual(stripped[kCGImagePropertyPixelWidth] as? Int, 4032)
+        XCTAssertEqual(stripped[kCGImagePropertyColorModel] as? String, "RGB")
+        XCTAssertNil(stripped[kCGImagePropertyGPSDictionary])
+        XCTAssertNil(stripped[kCGImagePropertyTIFFDictionary])
+        XCTAssertNil(stripped[kCGImagePropertyExifDictionary])
+        XCTAssertNil(stripped[kCGImagePropertyIPTCDictionary])
+        XCTAssertNil(stripped[kCGImagePropertyMakerAppleDictionary])
+    }
+
+    func testMediaCompressionPresetMetadata() {
+        for preset in MediaCompressionPreset.allCases {
+            XCTAssertGreaterThan(preset.estimatedRatio, 0)
+            XCTAssertLessThan(preset.estimatedRatio, 1)
+            XCTAssertFalse(preset.displayName.isEmpty)
+        }
+        XCTAssertTrue(MediaCompressionPreset.videoHEVC1080p.isVideo)
+        XCTAssertFalse(MediaCompressionPreset.photo2048.isVideo)
+
+        let res = MediaCompressionResult(originalID: "a", createdID: "b", originalBytes: 1000, compressedBytes: 320)
+        XCTAssertEqual(res.savedBytes, 680)
+        let clamped = MediaCompressionResult(originalID: "a", createdID: "b", originalBytes: 300, compressedBytes: 500)
+        XCTAssertEqual(clamped.savedBytes, 0)
     }
 }

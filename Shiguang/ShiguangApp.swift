@@ -1,8 +1,18 @@
 import SwiftUI
+import UIKit
 import UserNotifications
 
 extension Notification.Name {
     static let shiguangOpenOnThisDay = Notification.Name("shiguang.openOnThisDay")
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        OrientationManager.shared.allowedOrientations
+    }
 }
 
 final class AppNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
@@ -33,6 +43,8 @@ final class AppNotificationDelegate: NSObject, UNUserNotificationCenterDelegate 
 
 @main
 struct ShiguangApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
     @StateObject private var photoService = PhotoLibraryService()
     @StateObject private var settingsStore = SettingsStore()
     @StateObject private var statsStore = StatsStore()
@@ -40,6 +52,7 @@ struct ShiguangApp: App {
     @StateObject private var trashStore = PendingTrashStore()
     @StateObject private var resumeStore = ResumeSessionStore()
     @StateObject private var flightPackService = FlightPackService()
+    @StateObject private var bookmarkStore = BookmarkStore()
 
     init() {
         AudioSessionService.configureAmbient()
@@ -56,6 +69,7 @@ struct ShiguangApp: App {
                 .environmentObject(trashStore)
                 .environmentObject(resumeStore)
                 .environmentObject(flightPackService)
+                .environmentObject(bookmarkStore)
                 .preferredColorScheme(.dark)
         }
     }

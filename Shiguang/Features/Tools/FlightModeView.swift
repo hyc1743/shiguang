@@ -109,6 +109,7 @@ struct FlightModeView: View {
             ) {}
             .environmentObject(settingsStore)
             .environmentObject(photoService)
+            .environmentObject(seenStore)
         }
         .alert("使用蜂窝网络离线打包？", isPresented: $showCellularAlert) {
             Button("取消", role: .cancel) {}

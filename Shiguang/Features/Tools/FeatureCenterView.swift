@@ -9,13 +9,24 @@ struct FeatureCenterView: View {
     @EnvironmentObject private var seenStore: SeenHistoryStore
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var statsStore: StatsStore
+    @EnvironmentObject private var bookmarkStore: BookmarkStore
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
+    private enum ActiveToolSheet: String, Identifiable {
+        case compressor
+        case screenshots
+        case footprint
+        case bookmarks
+
+        var id: String { rawValue }
+    }
+
     @State private var showExcludedAlbumsSheet: Bool = false
     @State private var showFlightModeSheet: Bool = false
+    @State private var activeToolSheet: ActiveToolSheet? = nil
     @State private var isUpdatingReminder: Bool = false
     @State private var reminderStatusMessage: String? = nil
     @State private var reminderNeedsSettings: Bool = false
@@ -60,6 +71,38 @@ struct FeatureCenterView: View {
                 .environmentObject(seenStore)
                 .environmentObject(trashStore)
                 .environmentObject(statsStore)
+        }
+        .sheet(item: $activeToolSheet) { sheet in
+            switch sheet {
+            case .compressor:
+                MediaCompressorView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+            case .screenshots:
+                ScreenshotOrganizerView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+            case .footprint:
+                FootprintMapView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+                    .environmentObject(bookmarkStore)
+                    .environmentObject(flightPackService)
+            case .bookmarks:
+                BookmarksView()
+                    .environmentObject(bookmarkStore)
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+                    .environmentObject(flightPackService)
+            }
         }
         .onAppear {
             checkReminderAuthorizationIfNeeded()
@@ -242,8 +285,107 @@ struct FeatureCenterView: View {
                     subtitle: "回顾卡片与视频时一键归档至自定义相册",
                     isOn: flagBinding(\.quickAlbumArchiveEnabled)
                 )
+
+                divider
+
+                featureToggleRow(
+                    icon: "arrow.down.right.and.arrow.up.left",
+                    iconColor: DesignTokens.freedLime,
+                    title: "视频 / 大图压缩",
+                    subtitle: "HEVC 或缩放瘦身，保留拍摄参数与相册归属",
+                    isOn: flagBinding(\.mediaCompressionEnabled)
+                )
+
+                if settingsStore.featureFlags.mediaCompressionEnabled {
+                    toolEntryRow(title: "打开压缩瘦身工具", subtitle: "按体积排序挑选大视频与大图") {
+                        activeToolSheet = .compressor
+                    }
+                }
+
+                divider
+
+                featureToggleRow(
+                    icon: "text.viewfinder",
+                    iconColor: DesignTokens.accentBlue,
+                    title: "截图智能整理",
+                    subtitle: "本地 OCR 分类二维码/收据/聊天并支持搜文字",
+                    isOn: flagBinding(\.screenshotSmartScanEnabled)
+                )
+
+                if settingsStore.featureFlags.screenshotSmartScanEnabled {
+                    toolEntryRow(title: "打开截图智能整理", subtitle: "快速查找验证码、快递单与二维码") {
+                        activeToolSheet = .screenshots
+                    }
+                }
+
+                divider
+
+                featureToggleRow(
+                    icon: "map.fill",
+                    iconColor: Color(hex: 0x5EC2B7),
+                    title: "足迹地图",
+                    subtitle: "按拍摄地点聚合回顾与批量清理",
+                    isOn: flagBinding(\.footprintMapEnabled)
+                )
+
+                if settingsStore.featureFlags.footprintMapEnabled {
+                    toolEntryRow(title: "打开足迹地图", subtitle: "探索并整理各地拍摄照片") {
+                        activeToolSheet = .footprint
+                    }
+                }
+
+                divider
+
+                featureToggleRow(
+                    icon: "bookmark.fill",
+                    iconColor: Color(hex: 0xFFD166),
+                    title: "「待定」清单",
+                    subtitle: "拿不准的内容先暂存，稍后集中复核",
+                    isOn: flagBinding(\.bookmarkEnabled)
+                )
+
+                if settingsStore.featureFlags.bookmarkEnabled {
+                    toolEntryRow(
+                        title: "查看待定清单",
+                        subtitle: "当前共 \(bookmarkStore.count) 项待复核"
+                    ) {
+                        activeToolSheet = .bookmarks
+                    }
+                }
             }
         }
+    }
+
+    private func toolEntryRow(title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+        Button {
+            HapticService.selection(enabled: settingsStore.hapticsEnabled)
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                Spacer()
+                    .frame(width: 30)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(DesignTokens.accentBlue)
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(DesignTokens.textSecondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(DesignTokens.textTertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var paceAndProgressSection: some View {
@@ -275,6 +417,16 @@ struct FeatureCenterView: View {
                     title: "显示文件大小角标",
                     subtitle: "在卡片与列表中标注当前项预估体积",
                     isOn: flagBinding(\.showFileSizeBadge)
+                )
+
+                divider
+
+                featureToggleRow(
+                    icon: "rotate.right",
+                    iconColor: DesignTokens.accentBlue,
+                    title: "沉浸 / 视频允许横屏",
+                    subtitle: "进入全屏预览或横屏视频时解锁旋转",
+                    isOn: flagBinding(\.landscapeViewerEnabled)
                 )
             }
         }
@@ -347,6 +499,16 @@ struct FeatureCenterView: View {
                     title: "显示 iCloud 徽标",
                     subtitle: "标记仅保存在云端尚未缓存到本地的项目",
                     isOn: flagBinding(\.showICloudBadge)
+                )
+
+                divider
+
+                featureToggleRow(
+                    icon: "hand.raised.slash.fill",
+                    iconColor: DesignTokens.freedLime,
+                    title: "无痕分享（去定位 / EXIF）",
+                    subtitle: "分享时自动移除 GPS、设备型号等隐私信息",
+                    isOn: flagBinding(\.privacyShareEnabled)
                 )
 
                 divider

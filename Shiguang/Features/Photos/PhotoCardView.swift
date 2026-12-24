@@ -28,6 +28,8 @@ struct PhotoCardView: View {
     let canGoBack: Bool
     let canUndo: Bool
     let isQueuedForDelete: Bool
+    let isBookmarked: Bool
+    let showBookmarkAction: Bool
     let isLivePlaybackAllowed: Bool
     let liveStopSignal: UUID?
     let showICloudBadge: Bool
@@ -40,6 +42,7 @@ struct PhotoCardView: View {
     let heartBurstTrigger: UUID?
     let onImageLoaded: (String, UIImage) -> Void
     let onToggleFavorite: () -> Void
+    let onToggleBookmark: () -> Void
     let onTapArchiveAlbum: () -> Void
     let onTapConvertLiveToStill: () -> Void
     let onTapDelete: () -> Void
@@ -548,6 +551,19 @@ struct PhotoCardView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.isFavorite ? "取消收藏" : "收藏照片")
 
+                if showBookmarkAction {
+                    Button {
+                        onToggleBookmark()
+                    } label: {
+                        Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(isBookmarked ? Color(hex: 0xFFB84D) : .white)
+                            .glassCircle(size: 42)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isBookmarked ? "取消待定标记" : "标记为待定")
+                }
+
                 if showQuickAlbumArchive {
                     Button {
                         onTapArchiveAlbum()
@@ -741,6 +757,10 @@ struct PhotoCardView: View {
         guard !Task.isCancelled, item.id == currentID else { return }
 
         if let image {
+            if allowNetwork && isInCloudOnly {
+                photoService.markAssetLocallyAvailable(currentID)
+                isInCloudOnly = false
+            }
             loadedImage = image
             loadFailed = false
             failedUnderDataSaver = false

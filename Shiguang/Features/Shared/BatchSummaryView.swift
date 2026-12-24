@@ -11,12 +11,16 @@ struct BatchSummaryView: View {
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var settingsStore: SettingsStore
 
+    @Environment(\.openURL) private var openURL
+
     @State private var items: [MediaItem] = []
     @State private var isLoading: Bool = true
     @State private var isDeleting: Bool = false
     @State private var statusMessage: String? = nil
     @State private var statusIsError: Bool = false
     @State private var showClearAlert: Bool = false
+    @State private var showDeletedReminderAlert: Bool = false
+    @State private var lastDeletedCount: Int = 0
     @State private var sizeEstimationTask: Task<Void, Never>? = nil
 
     private let columns = [
@@ -108,6 +112,19 @@ struct BatchSummaryView: View {
             }
         } message: {
             Text("将清空当前待删列表中的 \(trashStore.count) 项，所有照片与视频都会保留在相册中。")
+        }
+        .alert("已移至「最近删除」", isPresented: $showDeletedReminderAlert) {
+            Button("前往系统相册") {
+                if let url = URL(string: "photos-redirect://") {
+                    openURL(url)
+                }
+                onConfirmSuccess()
+            }
+            Button("知道了", role: .cancel) {
+                onConfirmSuccess()
+            }
+        } message: {
+            Text("已将 \(lastDeletedCount) 项移至系统「最近删除」（30 天可恢复）。前往系统相册清空后可立即释放可用空间。")
         }
     }
 
@@ -244,13 +261,33 @@ struct BatchSummaryView: View {
     private var stickyActionBar: some View {
         VStack(spacing: 10) {
             if let statusMessage = statusMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: statusIsError ? "exclamationmark.circle.fill" : "info.circle.fill")
-                        .font(.system(size: 12.5))
-                    Text(statusMessage)
-                        .font(.system(size: 12.5, weight: .medium))
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: statusIsError ? "exclamationmark.circle.fill" : "info.circle.fill")
+                            .font(.system(size: 12.5))
+                        Text(statusMessage)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .multilineTextAlignment(.center)
+                    }
+                    .foregroundColor(statusIsError ? DesignTokens.destructiveRed : DesignTokens.textSecondary)
+
+                    if lastDeletedCount > 0 {
+                        Button {
+                            if let url = URL(string: "photos-redirect://") {
+                                openURL(url)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("前往系统相册清空以立即释放空间")
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(DesignTokens.accentBlue)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .foregroundColor(statusIsError ? DesignTokens.destructiveRed : DesignTokens.textSecondary)
                 .padding(.top, 2)
             }
 
@@ -477,13 +514,14 @@ struct BatchSummaryView: View {
                 statsStore.recordBatchDeleted(entries: deletedEntries)
                 trashStore.removeAll(ids: result.deletedIDs)
                 items.removeAll { deletedSet.contains($0.id) }
+                lastDeletedCount = deletedSet.count
                 HapticService.notification(.success, enabled: settingsStore.hapticsEnabled)
 
                 if result.failedCount > 0 {
                     statusIsError = true
-                    statusMessage = "已移至最近删除 \(result.deletedIDs.count) 项，有 \(result.failedCount) 项未能删除并已保留"
+                    statusMessage = "已移至系统「最近删除」\(result.deletedIDs.count) 项（30 天可恢复），有 \(result.failedCount) 项未能删除并已保留"
                 } else {
-                    onConfirmSuccess()
+                    showDeletedReminderAlert = true
                 }
             } else {
                 statusIsError = result.failedCount > 0

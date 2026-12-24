@@ -12,6 +12,7 @@ struct SameDayView: View {
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var flightPackService: FlightPackService
+    @EnvironmentObject private var bookmarkStore: BookmarkStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 
@@ -195,6 +196,7 @@ struct SameDayView: View {
             .environmentObject(trashStore)
             .environmentObject(settingsStore)
             .environmentObject(flightPackService)
+            .environmentObject(bookmarkStore)
         }
         .sheet(item: $sharePayload) { payload in
             ShareSheet(items: payload.items)
@@ -565,7 +567,8 @@ struct SameDayView: View {
     private func loadItems() async {
         let fetched: [MediaItem]
         if isOnThisDayMode {
-            fetched = photoService.fetchOnThisDayHistory(referenceDate: Date())
+            fetched = await photoService.fetchOnThisDayHistoryAsync(referenceDate: Date())
+            guard !Task.isCancelled else { return }
         } else {
             fetched = photoService.fetchAssetsOnSameDay(as: date ?? Date())
         }
@@ -748,7 +751,10 @@ struct SameDayView: View {
             }
         }
 
-        let shareItems = await photoService.requestShareItems(for: item.asset)
+        let shareItems = await photoService.requestShareItems(
+            for: item.asset,
+            privacyStrip: settingsStore.featureFlags.privacyShareEnabled
+        )
         guard showViewer, scenePhase == .active, viewerSelectionID == item.id else { return }
         if !shareItems.isEmpty {
             sharePayload = SharePayload(items: shareItems)

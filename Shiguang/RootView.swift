@@ -15,6 +15,7 @@ struct RootView: View {
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var resumeStore: ResumeSessionStore
     @EnvironmentObject private var flightPackService: FlightPackService
+    @EnvironmentObject private var bookmarkStore: BookmarkStore
 
     @State private var selectedTab: AppTab = .photos
     @State private var isTabBarHidden: Bool = false
@@ -111,6 +112,7 @@ struct RootView: View {
             .environmentObject(trashStore)
             .environmentObject(settingsStore)
             .environmentObject(flightPackService)
+            .environmentObject(bookmarkStore)
         }
         .sheet(isPresented: $showBatchSizeSheet) {
             BatchSizeSheet()
@@ -125,6 +127,7 @@ struct RootView: View {
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
                 .environmentObject(flightPackService)
+                .environmentObject(bookmarkStore)
         }
         .sheet(isPresented: $showFlightModeSheet) {
             FlightModeView(onOpenTrashSummary: {
@@ -140,6 +143,7 @@ struct RootView: View {
             .environmentObject(trashStore)
             .environmentObject(statsStore)
             .environmentObject(flightPackService)
+            .environmentObject(bookmarkStore)
         }
     }
 

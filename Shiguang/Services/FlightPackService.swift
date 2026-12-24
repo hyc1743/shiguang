@@ -15,7 +15,7 @@ final class FlightPackService: ObservableObject {
         static let isActive = "shiguang.flight.isActive"
     }
 
-    private static let manifestFilename = "manifest.json"
+    private nonisolated static let manifestFilename = "manifest.json"
 
     @Published private(set) var manifest: FlightPackManifest?
     @Published var config: FlightPackConfig {
@@ -653,10 +653,24 @@ final class FlightPackService: ObservableObject {
         if !fm.fileExists(atPath: packDirectoryURL.path) {
             try? fm.createDirectory(at: packDirectoryURL, withIntermediateDirectories: true)
         }
+        Self.cleanupStagingFiles(in: packDirectoryURL)
         var url = packDirectoryURL
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? url.setResourceValues(values)
+    }
+
+    private nonisolated static func cleanupStagingFiles(in dirURL: URL) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for item in items {
+            let name = item.lastPathComponent
+            if name.hasPrefix(".tmp_") || name.hasPrefix(".exp_") {
+                try? fm.removeItem(at: item)
+            }
+        }
     }
 
     private func rebuildEntryIndex() {
@@ -1044,9 +1058,12 @@ final class FlightPackService: ObservableObject {
         let avAsset = await requestAVAsset(for: asset)
         guard let avAsset, !Task.isCancelled else { return 0 }
 
-        let preset = AVAssetExportSession.exportPresets(compatibleWith: avAsset).contains(AVAssetExportPreset1280x720)
-            ? AVAssetExportPreset1280x720
-            : AVAssetExportPresetMediumQuality
+        let is720pCompatible = await AVAssetExportSession.determineCompatibility(
+            ofExportPreset: AVAssetExportPreset1280x720,
+            with: avAsset,
+            outputFileType: .mp4
+        )
+        let preset = is720pCompatible ? AVAssetExportPreset1280x720 : AVAssetExportPresetMediumQuality
         guard let session = AVAssetExportSession(asset: avAsset, presetName: preset) else {
             return 0
         }
@@ -1072,7 +1089,7 @@ final class FlightPackService: ObservableObject {
                     return
                 }
                 session.exportAsynchronously {
-                    once.resume(returning: session.status)
+                    once.resume(returning: exportBox.status)
                 }
             }
         } onCancel: {
@@ -1216,12 +1233,19 @@ private final class NetworkMonitorBox: @unchecked Sendable {
     }
 }
 
-private final class ExportSessionBox: @unchecked Sendable {
+final class ExportSessionBox: @unchecked Sendable {
     private let lock = NSLock()
     private weak var session: AVAssetExportSession?
 
     init(session: AVAssetExportSession) {
         self.session = session
+    }
+
+    var status: AVAssetExportSession.Status {
+        lock.lock()
+        let active = session
+        lock.unlock()
+        return active?.status ?? .failed
     }
 
     func cancel() {

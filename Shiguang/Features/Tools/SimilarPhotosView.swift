@@ -46,6 +46,7 @@ struct SimilarPhotosView: View {
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var statsStore: StatsStore
+    @EnvironmentObject private var seenStore: SeenHistoryStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var scanRange: ToolScanRange = .recent300
@@ -122,6 +123,9 @@ struct SimilarPhotosView: View {
                                         onKeepBestSelectRest: {
                                             toggleKeepBestSelectRest(for: group)
                                         },
+                                        onKeepWholeGroup: {
+                                            keepWholeGroup(group)
+                                        },
                                         onPreview: { itemID in
                                             previewContext = SimilarPreviewContext(
                                                 id: "\(group.id)-\(itemID)",
@@ -169,6 +173,7 @@ struct SimilarPhotosView: View {
             }
             .environmentObject(settingsStore)
             .environmentObject(photoService)
+            .environmentObject(seenStore)
         }
         .sheet(item: $previewContext) { context in
             SimilarComparisonPreviewSheet(
@@ -612,6 +617,17 @@ struct SimilarPhotosView: View {
         }
     }
 
+    private func keepWholeGroup(_ group: SimilarityGroup) {
+        let ids = group.items.map(\.id)
+        seenStore.markSeen(ids)
+        selectedIDs.subtract(ids)
+        HapticService.notification(.success, enabled: settingsStore.hapticsEnabled)
+        withAnimation(.easeInOut(duration: 0.25)) {
+            groups.removeAll { $0.id == group.id }
+        }
+        showToast("已整组保留")
+    }
+
     private func enqueueSelectedItems() {
         guard !isEnqueuing, !selectedIDs.isEmpty else { return }
         let lookup = allItemsByID
@@ -733,6 +749,7 @@ private struct SimilarityGroupCard: View {
     let allowNetwork: Bool
     let onToggleSelect: (String) -> Void
     let onKeepBestSelectRest: () -> Void
+    let onKeepWholeGroup: () -> Void
     let onPreview: (String) -> Void
 
     private var allNonBestSelected: Bool {
@@ -759,6 +776,20 @@ private struct SimilarityGroupCard: View {
                     .foregroundColor(DesignTokens.textSecondary)
 
                 Spacer(minLength: 4)
+
+                Button(action: onKeepWholeGroup) {
+                    Text("整组保留")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(DesignTokens.freedLime)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(DesignTokens.freedLime.opacity(0.14)))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(DesignTokens.freedLime.opacity(0.3), lineWidth: 0.7)
+                        )
+                }
+                .buttonStyle(.plain)
 
                 Button(action: onKeepBestSelectRest) {
                     Text(allNonBestSelected ? "取消本组选择" : "保留最佳，其余待删")

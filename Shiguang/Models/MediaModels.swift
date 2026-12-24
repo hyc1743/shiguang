@@ -115,6 +115,12 @@ struct FeatureFlags: Codable, Equatable {
     var resumeProgressEnabled: Bool = true
     var onThisDayWidgetEnabled: Bool = true
     var flightModeEnabled: Bool = true
+    var mediaCompressionEnabled: Bool = true
+    var privacyShareEnabled: Bool = false
+    var screenshotSmartScanEnabled: Bool = true
+    var footprintMapEnabled: Bool = true
+    var bookmarkEnabled: Bool = true
+    var landscapeViewerEnabled: Bool = true
 
     init(
         excludeFavorites: Bool = false,
@@ -130,7 +136,13 @@ struct FeatureFlags: Codable, Equatable {
         continuousReviewMode: Bool = false,
         resumeProgressEnabled: Bool = true,
         onThisDayWidgetEnabled: Bool = true,
-        flightModeEnabled: Bool = true
+        flightModeEnabled: Bool = true,
+        mediaCompressionEnabled: Bool = true,
+        privacyShareEnabled: Bool = false,
+        screenshotSmartScanEnabled: Bool = true,
+        footprintMapEnabled: Bool = true,
+        bookmarkEnabled: Bool = true,
+        landscapeViewerEnabled: Bool = true
     ) {
         self.excludeFavorites = excludeFavorites
         self.excludeAlbumOrganized = excludeAlbumOrganized
@@ -146,6 +158,12 @@ struct FeatureFlags: Codable, Equatable {
         self.resumeProgressEnabled = resumeProgressEnabled
         self.onThisDayWidgetEnabled = onThisDayWidgetEnabled
         self.flightModeEnabled = flightModeEnabled
+        self.mediaCompressionEnabled = mediaCompressionEnabled
+        self.privacyShareEnabled = privacyShareEnabled
+        self.screenshotSmartScanEnabled = screenshotSmartScanEnabled
+        self.footprintMapEnabled = footprintMapEnabled
+        self.bookmarkEnabled = bookmarkEnabled
+        self.landscapeViewerEnabled = landscapeViewerEnabled
     }
 
     enum CodingKeys: String, CodingKey {
@@ -163,6 +181,12 @@ struct FeatureFlags: Codable, Equatable {
         case resumeProgressEnabled
         case onThisDayWidgetEnabled
         case flightModeEnabled
+        case mediaCompressionEnabled
+        case privacyShareEnabled
+        case screenshotSmartScanEnabled
+        case footprintMapEnabled
+        case bookmarkEnabled
+        case landscapeViewerEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -181,6 +205,12 @@ struct FeatureFlags: Codable, Equatable {
         self.resumeProgressEnabled = try container.decodeIfPresent(Bool.self, forKey: .resumeProgressEnabled) ?? true
         self.onThisDayWidgetEnabled = try container.decodeIfPresent(Bool.self, forKey: .onThisDayWidgetEnabled) ?? true
         self.flightModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .flightModeEnabled) ?? true
+        self.mediaCompressionEnabled = try container.decodeIfPresent(Bool.self, forKey: .mediaCompressionEnabled) ?? true
+        self.privacyShareEnabled = try container.decodeIfPresent(Bool.self, forKey: .privacyShareEnabled) ?? false
+        self.screenshotSmartScanEnabled = try container.decodeIfPresent(Bool.self, forKey: .screenshotSmartScanEnabled) ?? true
+        self.footprintMapEnabled = try container.decodeIfPresent(Bool.self, forKey: .footprintMapEnabled) ?? true
+        self.bookmarkEnabled = try container.decodeIfPresent(Bool.self, forKey: .bookmarkEnabled) ?? true
+        self.landscapeViewerEnabled = try container.decodeIfPresent(Bool.self, forKey: .landscapeViewerEnabled) ?? true
     }
 
     var enabledToolsCount: Int {
@@ -189,6 +219,11 @@ struct FeatureFlags: Codable, Equatable {
         if blurDetectionEnabled { count += 1 }
         if liveToStillEnabled { count += 1 }
         if quickAlbumArchiveEnabled { count += 1 }
+        if flightModeEnabled { count += 1 }
+        if mediaCompressionEnabled { count += 1 }
+        if screenshotSmartScanEnabled { count += 1 }
+        if footprintMapEnabled { count += 1 }
+        if bookmarkEnabled { count += 1 }
         return count
     }
 }
@@ -859,6 +894,150 @@ struct FlightPackProgress: Equatable {
         let ratio = Double(completedCount) / Double(totalCount)
         guard ratio.isFinite else { return 0 }
         return min(1.0, max(0.0, ratio))
+    }
+}
+
+// MARK: - v2.2.0 Market-Gap Suite Models
+
+enum MediaCompressionPreset: String, CaseIterable, Identifiable, Codable {
+    case videoHEVC1080p
+    case video1080p
+    case video720p
+    case photo2048
+    case photo1600
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .videoHEVC1080p:
+            return "HEVC 1080p（推荐）"
+        case .video1080p:
+            return "H.264 1080p"
+        case .video720p:
+            return "720p 省空间"
+        case .photo2048:
+            return "高清 2048px"
+        case .photo1600:
+            return "轻巧 1600px"
+        }
+    }
+
+    var isVideo: Bool {
+        switch self {
+        case .videoHEVC1080p, .video1080p, .video720p:
+            return true
+        case .photo2048, .photo1600:
+            return false
+        }
+    }
+
+    var estimatedRatio: Double {
+        switch self {
+        case .videoHEVC1080p:
+            return 0.32
+        case .video1080p:
+            return 0.55
+        case .video720p:
+            return 0.25
+        case .photo2048:
+            return 0.45
+        case .photo1600:
+            return 0.28
+        }
+    }
+}
+
+struct MediaCompressionResult: Equatable {
+    let originalID: String
+    let createdID: String
+    let originalBytes: Int64
+    let compressedBytes: Int64
+
+    var savedBytes: Int64 {
+        max(0, originalBytes - compressedBytes)
+    }
+}
+
+enum ScreenshotCategory: String, CaseIterable, Identifiable, Codable {
+    case qrCode
+    case receipt
+    case chat
+    case document
+    case other
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .qrCode:
+            return "二维码"
+        case .receipt:
+            return "收据账单"
+        case .chat:
+            return "聊天记录"
+        case .document:
+            return "文档网页"
+        case .other:
+            return "其他"
+        }
+    }
+
+    var sfSymbol: String {
+        switch self {
+        case .qrCode:
+            return "qrcode"
+        case .receipt:
+            return "doc.text"
+        case .chat:
+            return "bubble.left.and.bubble.right"
+        case .document:
+            return "newspaper"
+        case .other:
+            return "photo"
+        }
+    }
+}
+
+struct ScreenshotScanItem: Identifiable, Equatable {
+    let id: String
+    let item: MediaItem
+    let category: ScreenshotCategory
+    let recognizedText: String
+    let hasBarcode: Bool
+}
+
+struct FootprintCluster: Identifiable, Equatable {
+    let id: String
+    let latitude: Double
+    let longitude: Double
+    let assetIDs: [String]
+    let representativeID: String
+
+    var count: Int {
+        assetIDs.count
+    }
+}
+
+struct MonthlyProgress: Identifiable, Equatable {
+    let year: Int
+    let month: Int
+    let totalCount: Int
+    let reviewedCount: Int
+
+    var id: String {
+        String(format: "%04d-%02d", locale: Locale(identifier: "en_US_POSIX"), year, month)
+    }
+
+    var fraction: Double {
+        guard totalCount > 0 else { return 0 }
+        let ratio = Double(max(0, reviewedCount)) / Double(totalCount)
+        guard ratio.isFinite else { return 0 }
+        return min(1.0, max(0.0, ratio))
+    }
+
+    var isComplete: Bool {
+        totalCount > 0 && reviewedCount >= totalCount
     }
 }
 

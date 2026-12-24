@@ -17,6 +17,8 @@ struct CardStackView: View {
     let batchID: UUID
     let canUndo: Bool
     let queuedDeleteIDs: Set<String>
+    let bookmarkedIDs: Set<String>
+    let showBookmarkAction: Bool
     let isLivePlaybackAllowed: Bool
     let liveStopSignal: UUID?
     let showICloudBadge: Bool
@@ -33,6 +35,7 @@ struct CardStackView: View {
     let onSkipNext: () -> Void
     let onGoPrevious: () -> Void
     let onToggleFavorite: (MediaItem) -> Void
+    let onToggleBookmark: (MediaItem) -> Void
     let onArchiveItem: (MediaItem) -> Void
     let onConvertLiveToStill: (MediaItem) -> Void
     let onTapUndo: () -> Void
@@ -103,6 +106,8 @@ struct CardStackView: View {
                         canGoBack: currentIndex - 1 > 0,
                         canUndo: canUndo,
                         isQueuedForDelete: queuedDeleteIDs.contains(prevItem.id),
+                        isBookmarked: bookmarkedIDs.contains(prevItem.id),
+                        showBookmarkAction: showBookmarkAction,
                         isLivePlaybackAllowed: false,
                         liveStopSignal: liveStopSignal,
                         showICloudBadge: showICloudBadge,
@@ -117,6 +122,7 @@ struct CardStackView: View {
                             cacheLoadedImage(id: id, image: image)
                         },
                         onToggleFavorite: {},
+                        onToggleBookmark: {},
                         onTapArchiveAlbum: {},
                         onTapConvertLiveToStill: {},
                         onTapDelete: {},
@@ -155,6 +161,8 @@ struct CardStackView: View {
                         canGoBack: canGoBack,
                         canUndo: canUndo,
                         isQueuedForDelete: queuedDeleteIDs.contains(item.id),
+                        isBookmarked: bookmarkedIDs.contains(item.id),
+                        showBookmarkAction: showBookmarkAction,
                         isLivePlaybackAllowed: false,
                         liveStopSignal: liveStopSignal,
                         showICloudBadge: showICloudBadge,
@@ -169,6 +177,7 @@ struct CardStackView: View {
                             cacheLoadedImage(id: id, image: image)
                         },
                         onToggleFavorite: {},
+                        onToggleBookmark: {},
                         onTapArchiveAlbum: {},
                         onTapConvertLiveToStill: {},
                         onTapDelete: {},
@@ -198,6 +207,8 @@ struct CardStackView: View {
                         canGoBack: canGoBack,
                         canUndo: canUndo,
                         isQueuedForDelete: queuedDeleteIDs.contains(topItem.id),
+                        isBookmarked: bookmarkedIDs.contains(topItem.id),
+                        showBookmarkAction: showBookmarkAction,
                         isLivePlaybackAllowed: isLivePlaybackAllowed,
                         liveStopSignal: liveStopSignal,
                         showICloudBadge: showICloudBadge,
@@ -213,6 +224,7 @@ struct CardStackView: View {
                             onImageLoaded(id, image)
                         },
                         onToggleFavorite: { onToggleFavorite(topItem) },
+                        onToggleBookmark: { onToggleBookmark(topItem) },
                         onTapArchiveAlbum: { onArchiveItem(topItem) },
                         onTapConvertLiveToStill: { onConvertLiveToStill(topItem) },
                         onTapDelete: {

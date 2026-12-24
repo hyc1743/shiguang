@@ -10,6 +10,8 @@ struct StatsView: View {
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var photoService: PhotoLibraryService
     @EnvironmentObject private var flightPackService: FlightPackService
+    @EnvironmentObject private var bookmarkStore: BookmarkStore
+    @Environment(\.openURL) private var openURL
 
     @State private var showSettings: Bool = false
     @State private var showFeatureCenter: Bool = false
@@ -17,6 +19,10 @@ struct StatsView: View {
 
     private enum ActiveTool: String, Identifiable {
         case flightMode
+        case mediaCompression
+        case screenshotScan
+        case footprintMap
+        case bookmarks
         case similar
         case blurry
         case liveToStill
@@ -70,6 +76,50 @@ struct StatsView: View {
                     subtitle: flightModeSubtitle,
                     icon: "airplane",
                     accent: DesignTokens.accentBlue
+                )
+            )
+        }
+        if flags.mediaCompressionEnabled {
+            cards.append(
+                ToolCardDescriptor(
+                    tool: .mediaCompression,
+                    title: "视频/大图压缩",
+                    subtitle: "保留元数据无损瘦身",
+                    icon: "rectangle.compress.vertical",
+                    accent: Color(hex: 0x5EEAD4)
+                )
+            )
+        }
+        if flags.screenshotSmartScanEnabled {
+            cards.append(
+                ToolCardDescriptor(
+                    tool: .screenshotScan,
+                    title: "截图智能整理",
+                    subtitle: "二维码 / 账单 / 搜索",
+                    icon: "text.viewfinder",
+                    accent: DesignTokens.accentBlue
+                )
+            )
+        }
+        if flags.footprintMapEnabled {
+            cards.append(
+                ToolCardDescriptor(
+                    tool: .footprintMap,
+                    title: "足迹地图",
+                    subtitle: "回顾拍摄地点聚落",
+                    icon: "map.fill",
+                    accent: Color(hex: 0x34D158)
+                )
+            )
+        }
+        if flags.bookmarkEnabled {
+            cards.append(
+                ToolCardDescriptor(
+                    tool: .bookmarks,
+                    title: "待定清单",
+                    subtitle: bookmarkStore.count > 0 ? "已标记 \(bookmarkStore.count) 项待复核" : "暂存犹豫的照片视频",
+                    icon: "bookmark.fill",
+                    accent: Color(hex: 0xFFB020)
                 )
             )
         }
@@ -169,6 +219,7 @@ struct StatsView: View {
                 .environmentObject(photoService)
                 .environmentObject(trashStore)
                 .environmentObject(flightPackService)
+                .environmentObject(bookmarkStore)
         }
         .sheet(isPresented: $showFeatureCenter) {
             FeatureCenterView()
@@ -178,6 +229,7 @@ struct StatsView: View {
                 .environmentObject(trashStore)
                 .environmentObject(seenStore)
                 .environmentObject(flightPackService)
+                .environmentObject(bookmarkStore)
         }
         .sheet(item: $activeTool) { tool in
             switch tool {
@@ -194,31 +246,79 @@ struct StatsView: View {
                 .environmentObject(seenStore)
                 .environmentObject(trashStore)
                 .environmentObject(statsStore)
+                .environmentObject(bookmarkStore)
+            case .mediaCompression:
+                MediaCompressorView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+                    .environmentObject(seenStore)
+                    .environmentObject(flightPackService)
+                    .environmentObject(bookmarkStore)
+            case .screenshotScan:
+                ScreenshotOrganizerView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+                    .environmentObject(seenStore)
+                    .environmentObject(flightPackService)
+                    .environmentObject(bookmarkStore)
+            case .footprintMap:
+                FootprintMapView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+                    .environmentObject(seenStore)
+                    .environmentObject(flightPackService)
+                    .environmentObject(bookmarkStore)
+            case .bookmarks:
+                BookmarksView()
+                    .environmentObject(photoService)
+                    .environmentObject(settingsStore)
+                    .environmentObject(trashStore)
+                    .environmentObject(statsStore)
+                    .environmentObject(seenStore)
+                    .environmentObject(flightPackService)
+                    .environmentObject(bookmarkStore)
             case .similar:
                 SimilarPhotosView()
                     .environmentObject(photoService)
                     .environmentObject(settingsStore)
                     .environmentObject(trashStore)
                     .environmentObject(statsStore)
+                    .environmentObject(seenStore)
+                    .environmentObject(flightPackService)
+                    .environmentObject(bookmarkStore)
             case .blurry:
                 BlurryPhotosView()
                     .environmentObject(photoService)
                     .environmentObject(settingsStore)
                     .environmentObject(trashStore)
                     .environmentObject(statsStore)
+                    .environmentObject(seenStore)
+                    .environmentObject(flightPackService)
+                    .environmentObject(bookmarkStore)
             case .liveToStill:
                 LiveToStillView()
                     .environmentObject(photoService)
                     .environmentObject(settingsStore)
                     .environmentObject(trashStore)
                     .environmentObject(statsStore)
+                    .environmentObject(seenStore)
+                    .environmentObject(flightPackService)
+                    .environmentObject(bookmarkStore)
             case .onThisDay:
                 SameDayView(isOnThisDayMode: true)
                     .environmentObject(photoService)
                     .environmentObject(settingsStore)
                     .environmentObject(trashStore)
                     .environmentObject(statsStore)
+                    .environmentObject(seenStore)
                     .environmentObject(flightPackService)
+                    .environmentObject(bookmarkStore)
             }
         }
     }
@@ -379,7 +479,7 @@ struct StatsView: View {
                     Text("功能中心")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(DesignTokens.textPrimary)
-                    Text("已开启 \(settingsStore.featureFlags.enabledToolsCount)/4 项整理工具 · 已排除 \(settingsStore.excludedAlbumIDs.count) 个相册")
+                    Text("已开启 \(settingsStore.featureFlags.enabledToolsCount) 项功能 · 已排除 \(settingsStore.excludedAlbumIDs.count) 个相册")
                         .font(.system(size: 12, weight: .medium))
                         .monospacedDigit()
                         .foregroundColor(DesignTokens.textSecondary)
@@ -591,6 +691,26 @@ struct StatsView: View {
                     .font(.system(size: 12))
                     .foregroundColor(DesignTokens.textTertiary)
             }
+
+            HStack(spacing: 8) {
+                Text("需前往系统「最近删除」彻底清空以立即释放空间")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(DesignTokens.textTertiary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Button {
+                    if let url = URL(string: "photos-redirect://") {
+                        openURL(url)
+                    }
+                } label: {
+                    Text("打开系统相册")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(DesignTokens.accentBlue)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 2)
         }
         .padding(18)
         .shiguangCard(cornerRadius: 20)

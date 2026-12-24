@@ -8,6 +8,7 @@ struct SettingsSheet: View {
     @EnvironmentObject private var photoService: PhotoLibraryService
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var flightPackService: FlightPackService
+    @EnvironmentObject private var bookmarkStore: BookmarkStore
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -26,7 +27,7 @@ struct SettingsSheet: View {
     ]
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.0"
     }
 
     var body: some View {
@@ -68,6 +69,7 @@ struct SettingsSheet: View {
                 .environmentObject(seenStore)
                 .environmentObject(trashStore)
                 .environmentObject(flightPackService)
+                .environmentObject(bookmarkStore)
         }
         .sheet(isPresented: $showExcludedAlbums) {
             ExcludedAlbumsSheet()
@@ -81,6 +83,7 @@ struct SettingsSheet: View {
                 .environmentObject(seenStore)
                 .environmentObject(trashStore)
                 .environmentObject(statsStore)
+                .environmentObject(bookmarkStore)
         }
         .alert("重置已回顾记录？", isPresented: $showResetSeenAlert) {
             Button("取消", role: .cancel) {}
@@ -158,7 +161,7 @@ struct SettingsSheet: View {
                                 .foregroundColor(DesignTokens.textPrimary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
-                            Text("已开启 \(settingsStore.featureFlags.enabledToolsCount)/4 项整理工具")
+                            Text("已开启 \(settingsStore.featureFlags.enabledToolsCount) 项功能")
                                 .font(.system(size: 12))
                                 .monospacedDigit()
                                 .foregroundColor(DesignTokens.textSecondary)
@@ -327,6 +330,10 @@ struct SettingsSheet: View {
                 toggleRow(title: "连续无限流", icon: "infinity", isOn: $settingsStore.featureFlags.continuousReviewMode)
                 divider
                 toggleRow(title: "断点续看", icon: "bookmark.fill", isOn: $settingsStore.featureFlags.resumeProgressEnabled)
+                divider
+                toggleRow(title: "无痕分享（去定位/EXIF）", icon: "lock.shield.fill", isOn: $settingsStore.featureFlags.privacyShareEnabled)
+                divider
+                toggleRow(title: "沉浸/视频允许横屏", icon: "rectangle.landscape.rotate", isOn: $settingsStore.featureFlags.landscapeViewerEnabled)
                 divider
                 Toggle(isOn: reminderToggleBinding) {
                     HStack(spacing: 12) {

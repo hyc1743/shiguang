@@ -31,6 +31,7 @@ struct ScopeFilterSheet: View {
 
     @EnvironmentObject private var photoService: PhotoLibraryService
     @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var seenStore: SeenHistoryStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedTab: ScopeTab
@@ -40,6 +41,7 @@ struct ScopeFilterSheet: View {
     @State private var draftVideoSortMode: VideoSortMode
 
     @State private var months: [MonthBucket] = []
+    @State private var progressByMonthID: [String: MonthlyProgress] = [:]
     @State private var albums: [AlbumSummary] = []
     @State private var isLoadingSources: Bool = true
 
@@ -113,7 +115,7 @@ struct ScopeFilterSheet: View {
             bottomActionBar
         }
         .task {
-            loadScopeSources()
+            await loadScopeSources()
         }
     }
 
@@ -239,23 +241,72 @@ struct ScopeFilterSheet: View {
                     ForEach(months) { bucket in
                         let bucketScope = ReviewScope.month(year: bucket.year, month: bucket.month)
                         let isSelected = draftScope == bucketScope
+                        let progress = progressByMonthID[bucket.id]
+                        let safeFraction: Double = {
+                            guard let raw = progress?.fraction, raw.isFinite else { return 0 }
+                            return min(1, max(0, raw))
+                        }()
                         Button {
                             HapticService.selection(enabled: settingsStore.hapticsEnabled)
                             draftScope = bucketScope
                         } label: {
-                            VStack(spacing: 3) {
+                            VStack(spacing: 4) {
                                 Text(bucket.displayTitle)
                                     .font(.system(size: 12.5, weight: isSelected ? .bold : .semibold))
                                     .foregroundColor(isSelected ? .white : DesignTokens.textPrimary)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.8)
-                                Text("\(bucket.count) 项")
-                                    .font(.system(size: 11))
-                                    .monospacedDigit()
-                                    .foregroundColor(isSelected ? Color.white.opacity(0.88) : DesignTokens.textTertiary)
+
+                                if let progress = progress {
+                                    if progress.isComplete {
+                                        HStack(spacing: 2) {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 8.5, weight: .bold))
+                                            Text("已整理")
+                                                .font(.system(size: 9.5, weight: .bold))
+                                        }
+                                        .foregroundColor(isSelected ? .white : DesignTokens.freedLime)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(
+                                            Capsule()
+                                                .fill(
+                                                    isSelected
+                                                        ? Color.white.opacity(0.22)
+                                                        : DesignTokens.freedLime.opacity(0.16)
+                                                )
+                                        )
+                                    } else {
+                                        Text("\(progress.reviewedCount)/\(bucket.count)")
+                                            .font(.system(size: 10.5))
+                                            .monospacedDigit()
+                                            .foregroundColor(isSelected ? Color.white.opacity(0.88) : DesignTokens.textTertiary)
+                                    }
+
+                                    GeometryReader { proxy in
+                                        ZStack(alignment: .leading) {
+                                            Capsule()
+                                                .fill(Color.white.opacity(isSelected ? 0.25 : 0.12))
+                                            Capsule()
+                                                .fill(
+                                                    progress.isComplete
+                                                        ? DesignTokens.freedLime
+                                                        : (isSelected ? Color.white : DesignTokens.accentBlue)
+                                                )
+                                                .frame(width: max(0, proxy.size.width * CGFloat(safeFraction)))
+                                        }
+                                    }
+                                    .frame(height: 3)
+                                    .padding(.top, 1)
+                                } else {
+                                    Text("\(bucket.count) 项")
+                                        .font(.system(size: 10.5))
+                                        .monospacedDigit()
+                                        .foregroundColor(isSelected ? Color.white.opacity(0.88) : DesignTokens.textTertiary)
+                                }
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 9)
                             .padding(.horizontal, 6)
                             .background(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -264,7 +315,9 @@ struct ScopeFilterSheet: View {
                             .overlay(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .strokeBorder(
-                                        isSelected ? Color.white.opacity(0.24) : DesignTokens.cardBorder,
+                                        isSelected
+                                            ? Color.white.opacity(0.24)
+                                            : (progress?.isComplete == true ? DesignTokens.freedLime.opacity(0.32) : DesignTokens.cardBorder),
                                         lineWidth: 0.75
                                     )
                             )
@@ -472,10 +525,23 @@ struct ScopeFilterSheet: View {
 
     // MARK: - Data & Actions
 
-    private func loadScopeSources() {
-        months = photoService.fetchAvailableMonths(isVideo: isVideo)
-        albums = AlbumService.fetchUserAlbums(onlyEditable: false)
+    private func loadScopeSources() async {
+        let fetchedMonths = photoService.fetchAvailableMonths(isVideo: isVideo)
+        let fetchedAlbums = AlbumService.fetchUserAlbums(onlyEditable: false)
+        months = fetchedMonths
+        albums = fetchedAlbums
         isLoadingSources = false
+
+        let progressList = await photoService.fetchMonthlyProgress(
+            isVideo: isVideo,
+            seenIDs: seenStore.seenIDs
+        )
+        guard !Task.isCancelled else { return }
+        var map: [String: MonthlyProgress] = [:]
+        for entry in progressList {
+            map[entry.id] = entry
+        }
+        progressByMonthID = map
     }
 
     private func applyChanges() {

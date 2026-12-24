@@ -12,6 +12,7 @@ struct PhotosDeckView: View {
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var resumeStore: ResumeSessionStore
     @EnvironmentObject private var flightPackService: FlightPackService
+    @EnvironmentObject private var bookmarkStore: BookmarkStore
 
     let isActiveTab: Bool
     let isSuspendedByModal: Bool
@@ -272,6 +273,11 @@ struct PhotosDeckView: View {
                 }
             }
         }
+        .onChange(of: settingsStore.featureFlags.landscapeViewerEnabled) { enabled in
+            if !enabled {
+                OrientationManager.shared.setLandscapeAllowed(false)
+            }
+        }
         .onChange(of: isLivePlaybackAllowed) { allowed in
             if !allowed {
                 liveStopSignal = UUID()
@@ -282,6 +288,7 @@ struct PhotosDeckView: View {
                 if isImmersionActive {
                     exitImmersion()
                 }
+                OrientationManager.shared.setLandscapeAllowed(false)
                 autoAdvanceTask?.cancel()
                 liveStopSignal = UUID()
                 stopAllCaching()
@@ -329,6 +336,7 @@ struct PhotosDeckView: View {
             updateCachingWindow()
         }
         .onDisappear {
+            OrientationManager.shared.setLandscapeAllowed(false)
             stopAllCaching()
             toastTask?.cancel()
             completionTask?.cancel()
@@ -342,6 +350,7 @@ struct PhotosDeckView: View {
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
                 .environmentObject(flightPackService)
+                .environmentObject(bookmarkStore)
         }
         .sheet(item: $sharePayload) { payload in
             ShareSheet(items: payload.items)
@@ -359,7 +368,9 @@ struct PhotosDeckView: View {
             )
             .environmentObject(photoService)
             .environmentObject(settingsStore)
+            .environmentObject(seenStore)
             .environmentObject(flightPackService)
+            .environmentObject(bookmarkStore)
         }
         .sheet(item: $albumPickerTarget) { target in
             AlbumPickerSheet(assetIDs: target.assetIDs) { albumTitle in
@@ -368,6 +379,7 @@ struct PhotosDeckView: View {
             .environmentObject(settingsStore)
             .environmentObject(photoService)
             .environmentObject(flightPackService)
+            .environmentObject(bookmarkStore)
         }
     }
 
@@ -519,22 +531,32 @@ struct PhotosDeckView: View {
                 Button {
                     prepareShareCurrentItem()
                 } label: {
-                    Group {
-                        if isPreparingShare {
-                            ProgressView()
-                                .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                .scaleEffect(0.75)
-                        } else {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundColor(currentItem == nil ? DesignTokens.textTertiary : DesignTokens.textPrimary)
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            if isPreparingShare {
+                                ProgressView()
+                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                    .scaleEffect(0.75)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(currentItem == nil ? DesignTokens.textTertiary : DesignTokens.textPrimary)
+                            }
+                        }
+                        .glassCircle(size: 36)
+
+                        if settingsStore.featureFlags.privacyShareEnabled && !isPreparingShare {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(DesignTokens.freedLime)
+                                .background(Circle().fill(DesignTokens.canvasBackground).padding(-1))
+                                .offset(x: 2, y: -2)
                         }
                     }
-                    .glassCircle(size: 36)
                 }
                 .buttonStyle(.plain)
                 .disabled(currentItem == nil || isPreparingShare)
-                .accessibilityLabel("分享当前照片")
+                .accessibilityLabel(settingsStore.featureFlags.privacyShareEnabled ? "无痕分享当前照片" : "分享当前照片")
             }
         }
     }
@@ -668,6 +690,8 @@ struct PhotosDeckView: View {
                         batchID: batchID,
                         canUndo: !undoStack.isEmpty,
                         queuedDeleteIDs: trashStore.idSet,
+                        bookmarkedIDs: bookmarkStore.bookmarkedIDs,
+                        showBookmarkAction: settingsStore.featureFlags.bookmarkEnabled,
                         isLivePlaybackAllowed: isLivePlaybackAllowed,
                         liveStopSignal: liveStopSignal,
                         showICloudBadge: settingsStore.featureFlags.showICloudBadge,
@@ -693,6 +717,9 @@ struct PhotosDeckView: View {
                         },
                         onToggleFavorite: { item in
                             toggleFavorite(item: item)
+                        },
+                        onToggleBookmark: { item in
+                            toggleBookmark(item: item)
                         },
                         onArchiveItem: { item in
                             HapticService.selection(enabled: settingsStore.hapticsEnabled)
@@ -1612,9 +1639,17 @@ struct PhotosDeckView: View {
         }
     }
 
+    private func toggleBookmark(item: MediaItem) {
+        let wasBookmarked = bookmarkStore.contains(item.id)
+        bookmarkStore.toggle(item.id)
+        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+        showToast(wasBookmarked ? "已取消待定" : "已加入待定清单")
+    }
+
     private func prepareShareCurrentItem() {
         guard let item = currentItem, !isPreparingShare else { return }
         isPreparingShare = true
+        let privacyStrip = settingsStore.featureFlags.privacyShareEnabled
         HapticService.selection(enabled: settingsStore.hapticsEnabled)
 
         Task {
@@ -1623,17 +1658,23 @@ struct PhotosDeckView: View {
                 await MainActor.run {
                     isPreparingShare = false
                     sharePayload = SharePayload(items: [localImage])
+                    if privacyStrip {
+                        showToast("已无痕导出（无定位/EXIF）")
+                    }
                 }
                 return
             }
 
-            let items = await photoService.requestShareItems(for: item.asset)
+            let items = await photoService.requestShareItems(for: item.asset, privacyStrip: privacyStrip)
             await MainActor.run {
                 isPreparingShare = false
                 if items.isEmpty {
                     showToast("暂时无法导出该照片")
                 } else {
                     sharePayload = SharePayload(items: items)
+                    if privacyStrip {
+                        showToast("已移除定位与 EXIF 信息")
+                    }
                 }
             }
         }
@@ -1647,6 +1688,9 @@ struct PhotosDeckView: View {
         immersionLoadFailed = false
         immersionAllowOneTimeNetwork = false
         immersionRetryToken = 0
+        if settingsStore.featureFlags.landscapeViewerEnabled {
+            OrientationManager.shared.setLandscapeAllowed(true)
+        }
         withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
             isImmersionActive = true
         }
@@ -1654,6 +1698,7 @@ struct PhotosDeckView: View {
     }
 
     private func exitImmersion() {
+        OrientationManager.shared.setLandscapeAllowed(false)
         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
             isImmersionActive = false
             immersionDismissOffset = 0
@@ -1693,6 +1738,9 @@ struct PhotosDeckView: View {
         )
         guard !Task.isCancelled, immersionItem?.id == item.id else { return }
         if let highRes {
+            if allowNetwork {
+                photoService.markAssetLocallyAvailable(item.id)
+            }
             immersionImage = highRes
             immersionLoadFailed = false
         } else if immersionImage == nil && activePreviewImage == nil {

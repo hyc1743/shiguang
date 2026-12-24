@@ -1,6 +1,8 @@
 import AVFoundation
+import Photos
 import PhotosUI
 import SwiftUI
+import UIKit
 
 struct LivePhotoView: UIViewRepresentable {
     let livePhoto: PHLivePhoto?

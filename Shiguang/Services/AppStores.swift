@@ -771,3 +771,79 @@ final class ResumeSessionStore: ObservableObject {
         }
     }
 }
+
+// MARK: - Bookmark Store
+
+@MainActor
+final class BookmarkStore: ObservableObject {
+    private static let storageKey = "shiguang.bookmarks.ids"
+
+    @Published private(set) var bookmarkedIDs: Set<String>
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.storageKey),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            self.bookmarkedIDs = Set(decoded.filter { !$0.isEmpty })
+        } else {
+            self.bookmarkedIDs = []
+        }
+    }
+
+    var count: Int {
+        bookmarkedIDs.count
+    }
+
+    func contains(_ id: String) -> Bool {
+        bookmarkedIDs.contains(id)
+    }
+
+    func add(_ id: String) {
+        guard !id.isEmpty else { return }
+        if bookmarkedIDs.insert(id).inserted {
+            persist()
+        }
+    }
+
+    func add(_ ids: [String]) {
+        var didChange = false
+        for id in ids where !id.isEmpty {
+            if bookmarkedIDs.insert(id).inserted {
+                didChange = true
+            }
+        }
+        if didChange {
+            persist()
+        }
+    }
+
+    func remove(_ id: String) {
+        if bookmarkedIDs.remove(id) != nil {
+            persist()
+        }
+    }
+
+    func toggle(_ id: String) {
+        guard !id.isEmpty else { return }
+        if bookmarkedIDs.contains(id) {
+            bookmarkedIDs.remove(id)
+        } else {
+            bookmarkedIDs.insert(id)
+        }
+        persist()
+    }
+
+    func clear() {
+        guard !bookmarkedIDs.isEmpty else { return }
+        bookmarkedIDs = []
+        persist()
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(Array(bookmarkedIDs)) {
+            defaults.set(data, forKey: Self.storageKey)
+        }
+    }
+}

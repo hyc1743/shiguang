@@ -12,6 +12,7 @@ struct PhotoDetailSheet: View {
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var flightPackService: FlightPackService
+    @EnvironmentObject private var bookmarkStore: BookmarkStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var metadata: PhotoMetadata? = nil
@@ -22,6 +23,8 @@ struct PhotoDetailSheet: View {
     @State private var showAlbumPicker: Bool = false
     @State private var isConvertingToStill: Bool = false
     @State private var didConvertToStill: Bool = false
+    @State private var isPreparingPrivacyShare: Bool = false
+    @State private var privacySharePayload: SharePayload? = nil
     @State private var toastMessage: String? = nil
     @State private var toastIsError: Bool = false
     @State private var toastTask: Task<Void, Never>? = nil
@@ -31,6 +34,11 @@ struct PhotoDetailSheet: View {
     )
     @State private var pins: [LocationPin] = []
     @State private var sameDayTarget: SameDayTarget? = nil
+
+    private struct SharePayload: Identifiable {
+        let id = UUID()
+        let items: [Any]
+    }
 
     private struct LocationPin: Identifiable {
         let id = UUID()
@@ -48,8 +56,15 @@ struct PhotoDetailSheet: View {
     }
 
     private var hasQuickActions: Bool {
-        settingsStore.featureFlags.quickAlbumArchiveEnabled
-            || (item.isLivePhoto && settingsStore.featureFlags.liveToStillEnabled)
+        let flags = settingsStore.featureFlags
+        return flags.quickAlbumArchiveEnabled
+            || flags.bookmarkEnabled
+            || flags.privacyShareEnabled
+            || (item.isLivePhoto && flags.liveToStillEnabled)
+    }
+
+    private var quickActionColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: 118), spacing: 8)]
     }
 
     var body: some View {
@@ -124,6 +139,7 @@ struct PhotoDetailSheet: View {
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
                 .environmentObject(flightPackService)
+                .environmentObject(bookmarkStore)
         }
         .sheet(isPresented: $showAlbumPicker) {
             AlbumPickerSheet(assetIDs: [item.id]) { albumTitle in
@@ -131,6 +147,9 @@ struct PhotoDetailSheet: View {
             }
             .environmentObject(settingsStore)
             .environmentObject(photoService)
+        }
+        .sheet(item: $privacySharePayload) { payload in
+            ShareSheet(items: payload.items)
         }
     }
 
@@ -149,7 +168,32 @@ struct PhotoDetailSheet: View {
     }
 
     private var quickActionRow: some View {
-        HStack(spacing: 10) {
+        let isBookmarked = bookmarkStore.contains(item.id)
+        return LazyVGrid(columns: quickActionColumns, spacing: 8) {
+            if settingsStore.featureFlags.bookmarkEnabled {
+                Button {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    bookmarkStore.toggle(item.id)
+                    let nowBookmarked = bookmarkStore.contains(item.id)
+                    showToast(nowBookmarked ? "已加入待定清单" : "已移出待定清单", isError: false)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(isBookmarked ? Color(hex: 0xFFB020) : .white)
+                        Text(isBookmarked ? "已待定" : "待定")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .glassCapsule()
+                }
+                .buttonStyle(.plain)
+            }
+
             if settingsStore.featureFlags.quickAlbumArchiveEnabled {
                 Button {
                     HapticService.selection(enabled: settingsStore.hapticsEnabled)
@@ -170,6 +214,36 @@ struct PhotoDetailSheet: View {
                     .glassCapsule()
                 }
                 .buttonStyle(.plain)
+            }
+
+            if settingsStore.featureFlags.privacyShareEnabled {
+                Button {
+                    Task {
+                        await shareWithPrivacyStrip()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isPreparingPrivacyShare {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(DesignTokens.freedLime)
+                        }
+                        Text("无痕分享")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .glassCapsule()
+                }
+                .buttonStyle(.plain)
+                .disabled(isPreparingPrivacyShare)
             }
 
             if item.isLivePhoto && settingsStore.featureFlags.liveToStillEnabled {
@@ -745,6 +819,25 @@ struct PhotoDetailSheet: View {
             abs(coordinate.longitude),
             lonDir
         )
+    }
+
+    private func shareWithPrivacyStrip() async {
+        guard !isPreparingPrivacyShare else { return }
+        if flightPackService.isFlightModeActive {
+            showToast("飞行模式下暂不支持导出无痕原图", isError: true)
+            return
+        }
+        isPreparingPrivacyShare = true
+        defer { isPreparingPrivacyShare = false }
+
+        let shareItems = await photoService.requestShareItems(for: item.asset, privacyStrip: true)
+        guard !Task.isCancelled else { return }
+        if !shareItems.isEmpty {
+            privacySharePayload = SharePayload(items: shareItems)
+        } else {
+            HapticService.notification(.error, enabled: settingsStore.hapticsEnabled)
+            showToast("无痕导出失败，请确认文件在本地可用", isError: true)
+        }
     }
 
     private func convertLiveToStill() async {

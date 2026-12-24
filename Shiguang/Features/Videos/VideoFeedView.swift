@@ -17,6 +17,7 @@ struct VideoFeedView: View {
     @EnvironmentObject private var trashStore: PendingTrashStore
     @EnvironmentObject private var resumeStore: ResumeSessionStore
     @EnvironmentObject private var flightPackService: FlightPackService
+    @EnvironmentObject private var bookmarkStore: BookmarkStore
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.displayScale) private var displayScale
 
@@ -60,6 +61,8 @@ struct VideoFeedView: View {
     @State private var detailItem: MediaItem? = nil
     @State private var showScopeFilterSheet: Bool = false
     @State private var albumPickerTarget: AlbumPickerTarget? = nil
+    @State private var isLandscapeFullscreen: Bool = false
+    @State private var showLandscapeControls: Bool = true
 
     @State private var favoriteInFlightIDs: Set<String> = []
     @State private var isScrubDragging: Bool = false
@@ -176,6 +179,7 @@ struct VideoFeedView: View {
             }
         }
         .onDisappear {
+            exitLandscapeFullscreenIfNeeded()
             cancelPendingTasks()
             playIndicatorTask?.cancel()
             toastTask?.cancel()
@@ -197,6 +201,7 @@ struct VideoFeedView: View {
                     }
                 }
             } else {
+                exitLandscapeFullscreenIfNeeded()
                 autoAdvanceTask?.cancel()
                 autoAdvanceTask = nil
                 resetInteractionState(cancelScrub: true)
@@ -207,6 +212,7 @@ struct VideoFeedView: View {
         }
         .onChange(of: isSuspendedByModal) { suspended in
             if suspended {
+                exitLandscapeFullscreenIfNeeded()
                 autoAdvanceTask?.cancel()
                 autoAdvanceTask = nil
                 resetInteractionState(cancelScrub: true)
@@ -228,6 +234,7 @@ struct VideoFeedView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase != .active {
+                exitLandscapeFullscreenIfNeeded()
                 autoAdvanceTask?.cancel()
                 autoAdvanceTask = nil
                 resetInteractionState(cancelScrub: true)
@@ -235,6 +242,22 @@ struct VideoFeedView: View {
                 resumeStore.flushPendingPersistence()
             }
             syncPlaybackAllowance()
+        }
+        .onChange(of: settingsStore.featureFlags.landscapeViewerEnabled) { enabled in
+            if !enabled {
+                exitLandscapeFullscreenIfNeeded()
+            }
+        }
+        .onChange(of: playback.isReadyToPlay) { ready in
+            guard ready,
+                  let activeID = playback.activeAssetID,
+                  !flightPackService.isFlightModeActive,
+                  let activeItem = items.first(where: { $0.id == activeID }),
+                  allowNetwork(for: activeItem) else { return }
+            photoService.markAssetLocallyAvailable(activeID)
+            if cloudOnlyMap[activeID] == true {
+                cloudOnlyMap[activeID] = false
+            }
         }
         .onChange(of: detailItem != nil) { isPresented in
             if isPresented {
@@ -306,6 +329,7 @@ struct VideoFeedView: View {
                 .environmentObject(trashStore)
                 .environmentObject(settingsStore)
                 .environmentObject(flightPackService)
+                .environmentObject(bookmarkStore)
         }
         .sheet(isPresented: $showScopeFilterSheet) {
             ScopeFilterSheet(
@@ -320,12 +344,30 @@ struct VideoFeedView: View {
             )
             .environmentObject(photoService)
             .environmentObject(settingsStore)
+            .environmentObject(seenStore)
         }
         .sheet(item: $albumPickerTarget) { target in
             AlbumPickerSheet(assetIDs: [target.id]) { albumTitle in
                 showToast("已加入相册「\(albumTitle)」")
             }
             .environmentObject(settingsStore)
+        }
+        .fullScreenCover(
+            isPresented: $isLandscapeFullscreen,
+            onDismiss: {
+                resetInteractionState(cancelScrub: true)
+                OrientationManager.shared.setLandscapeAllowed(false)
+            }
+        ) {
+            if let item = currentItem {
+                landscapeFullscreenOverlay(for: item)
+            } else {
+                Color.black
+                    .ignoresSafeArea()
+                    .onAppear {
+                        isLandscapeFullscreen = false
+                    }
+            }
         }
     }
 
@@ -411,8 +453,8 @@ struct VideoFeedView: View {
                     .clipped()
             }
 
-            // Single active AVPlayerLayer rendered ONLY on the current slot (zero ghost audio).
-            if isCurrent {
+            // Single active AVPlayerLayer rendered ONLY on the current slot (detached while landscape overlay owns it).
+            if isCurrent && !isLandscapeFullscreen {
                 VideoPlayerLayerView(
                     player: playback.activeAssetID == item.id ? playback.player : nil,
                     videoGravity: gravity
@@ -812,33 +854,169 @@ struct VideoFeedView: View {
                 Spacer()
             }
 
-            // Right: pending trash pill when non-empty
-            if trashStore.count > 0 {
-                Button {
-                    HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
-                    onOpenTrashSummary("待确认删除")
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "trash.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(DesignTokens.destructiveRed)
-                        Text("\(trashStore.count)")
-                            .font(.system(size: 13, weight: .bold).monospacedDigit())
+            // Right: optional landscape fullscreen toggle + pending trash pill
+            HStack(spacing: 8) {
+                if settingsStore.featureFlags.landscapeViewerEnabled,
+                   currentItem != nil,
+                   !isShowingCompletion {
+                    Button {
+                        enterLandscapeFullscreen()
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(.white)
+                            .glassCircle(size: 36)
                     }
-                    .padding(.horizontal, 11)
-                    .frame(height: 34)
-                    .glassCapsule()
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("横屏全屏播放")
                 }
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
-                .accessibilityLabel("待确认删除 \(trashStore.count) 项")
-            } else {
-                // Keep center progress bar balanced.
-                Color.clear
-                    .frame(width: 40, height: 40)
+
+                if trashStore.count > 0 {
+                    Button {
+                        HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                        onOpenTrashSummary("待确认删除")
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "trash.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(DesignTokens.destructiveRed)
+                            Text("\(trashStore.count)")
+                                .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                .foregroundColor(.white)
+                        }
+                        .padding(.horizontal, 11)
+                        .frame(height: 34)
+                        .glassCapsule()
+                    }
+                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    .accessibilityLabel("待确认删除 \(trashStore.count) 项")
+                } else if !settingsStore.featureFlags.landscapeViewerEnabled || currentItem == nil || isShowingCompletion {
+                    // Keep center progress bar balanced.
+                    Color.clear
+                        .frame(width: 40, height: 40)
+                }
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: trashStore.count)
+    }
+
+    private func landscapeFullscreenOverlay(for item: MediaItem) -> some View {
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+
+            VideoPlayerLayerView(
+                player: playback.activeAssetID == item.id ? playback.player : nil,
+                videoGravity: .resizeAspect
+            )
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showLandscapeControls.toggle()
+                }
+            }
+
+            if showLandscapeControls {
+                VStack(spacing: 0) {
+                    // Top bar
+                    HStack(spacing: 12) {
+                        Button {
+                            exitLandscapeFullscreen()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 13, weight: .bold))
+                                Text("退出全屏")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .frame(height: 36)
+                            .glassCapsule()
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                            playback.toggleMute()
+                        } label: {
+                            Image(systemName: playback.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(playback.isMuted ? DesignTokens.destructiveRed : .white)
+                                .glassCircle(size: 38)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(playback.isMuted ? "开启声音" : "静音")
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 14)
+
+                    Spacer()
+
+                    // Center play/pause button
+                    Button {
+                        handleSingleTapPlayPause(item: item)
+                    } label: {
+                        Image(systemName: playback.isPausedByUser ? "play.fill" : "pause.fill")
+                            .font(.system(size: 26, weight: .bold))
+                            .foregroundColor(.white)
+                            .glassCircle(size: 62)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    // Bottom scrub bar
+                    scrubBarSection(for: item)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 22)
+                }
+                .background {
+                    VStack(spacing: 0) {
+                        LinearGradient(
+                            colors: [Color.black.opacity(0.6), .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 110)
+                        Spacer()
+                        LinearGradient(
+                            colors: [.clear, Color.black.opacity(0.65)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 130)
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                }
+                .transition(.opacity)
+            }
+        }
+        .statusBarHidden(true)
+    }
+
+    private func enterLandscapeFullscreen() {
+        guard settingsStore.featureFlags.landscapeViewerEnabled, currentItem != nil else { return }
+        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+        resetInteractionState(cancelScrub: true)
+        showLandscapeControls = true
+        isLandscapeFullscreen = true
+        OrientationManager.shared.setLandscapeAllowed(true)
+    }
+
+    private func exitLandscapeFullscreenIfNeeded() {
+        guard isLandscapeFullscreen else { return }
+        exitLandscapeFullscreen()
+    }
+
+    private func exitLandscapeFullscreen() {
+        resetInteractionState(cancelScrub: true)
+        isLandscapeFullscreen = false
+        OrientationManager.shared.setLandscapeAllowed(false)
     }
 
     private func metadataOverlay(for item: MediaItem) -> some View {
@@ -944,33 +1122,62 @@ struct VideoFeedView: View {
                 toggleFavorite(for: item, alwaysBurstOnEnable: true)
             }
 
-            // Share
+            // Share (honors privacyShareEnabled when online)
             Button {
                 shareVideo(item: item)
             } label: {
                 VStack(spacing: 4) {
-                    Group {
-                        if isExportingShare {
-                            ProgressView()
-                                .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                .scaleEffect(0.85)
-                        } else {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundColor(.white)
-                                .offset(y: -1)
+                    ZStack(alignment: .topTrailing) {
+                        Group {
+                            if isExportingShare {
+                                ProgressView()
+                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                    .scaleEffect(0.85)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .offset(y: -1)
+                            }
+                        }
+                        .glassCircle(size: 46)
+
+                        if settingsStore.featureFlags.privacyShareEnabled && !flightPackService.isFlightModeActive {
+                            Image(systemName: "checkmark.shield.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(DesignTokens.freedLime)
+                                .background(Circle().fill(Color.black.opacity(0.75)))
+                                .offset(x: 2, y: -2)
                         }
                     }
-                    .glassCircle(size: 46)
 
-                    Text("分享")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.white.opacity(0.88))
-                        .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+                    Text(
+                        settingsStore.featureFlags.privacyShareEnabled && !flightPackService.isFlightModeActive
+                            ? "无痕"
+                            : "分享"
+                    )
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white.opacity(0.88))
+                    .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
                 }
             }
             .buttonStyle(.plain)
             .disabled(isExportingShare)
+
+            // Pending bookmark ("待定") queue button
+            if settingsStore.featureFlags.bookmarkEnabled {
+                let isBookmarked = bookmarkStore.contains(item.id)
+                actionButton(
+                    systemImage: isBookmarked ? "bookmark.fill" : "bookmark",
+                    tint: isBookmarked ? Color(hex: 0xFFB020) : .white,
+                    label: isBookmarked ? "已待定" : "待定",
+                    disabled: isTransitioningPage || isDeletingTransition
+                ) {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    bookmarkStore.toggle(item.id)
+                    showToast(bookmarkStore.contains(item.id) ? "已加入待定清单" : "已移出待定清单")
+                }
+            }
 
             // Quick archive to album (when enabled in Feature Center)
             if settingsStore.featureFlags.quickAlbumArchiveEnabled {
@@ -1648,6 +1855,7 @@ struct VideoFeedView: View {
         trimThumbnailCache()
 
         guard let item = currentItem else {
+            exitLandscapeFullscreenIfNeeded()
             playback.stopAndRelease()
             if hasLoadedBatch && batchStartedWithItems {
                 if settingsStore.featureFlags.continuousReviewMode && isActiveTab && !isSuspendedByModal && !isPreparingBatch {
@@ -1860,10 +2068,11 @@ struct VideoFeedView: View {
         isExportingShare = true
         let requestBatchID = batchID
         let targetID = item.id
+        let stripPrivacy = settingsStore.featureFlags.privacyShareEnabled
 
         shareTask?.cancel()
         shareTask = Task {
-            let exported = await photoService.requestShareItems(for: item.asset)
+            let exported = await photoService.requestShareItems(for: item.asset, privacyStrip: stripPrivacy)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard self.batchID == requestBatchID else { return }
@@ -1876,6 +2085,9 @@ struct VideoFeedView: View {
                 if exported.isEmpty {
                     showToast("视频导出失败，请稍后重试")
                 } else {
+                    if stripPrivacy {
+                        showToast("已去除位置与拍摄信息")
+                    }
                     sharePayload = SharePayload(items: exported)
                 }
             }
@@ -2120,16 +2332,21 @@ struct VideoFeedView: View {
             height: min(max(viewSize.height * scale, 960), 2796)
         )
         guard !Task.isCancelled else { return }
+        let permittedNetwork = allowNetwork(for: item)
         if let image = await photoService.requestImage(
             for: item.asset,
             targetSize: targetSize,
             contentMode: .aspectFill,
-            allowNetwork: allowNetwork(for: item)
+            allowNetwork: permittedNetwork
         ) {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard !Task.isCancelled,
                       items.contains(where: { $0.id == item.id }) else { return }
+                if permittedNetwork && !flightPackService.isFlightModeActive {
+                    photoService.markAssetLocallyAvailable(item.id)
+                    cloudOnlyMap[item.id] = false
+                }
                 thumbnails[item.id] = image
             }
         }

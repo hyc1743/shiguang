@@ -432,8 +432,174 @@ final class PhotoLibraryService: ObservableObject {
         }
     }
 
+    func markAssetLocallyAvailable(_ id: String) {
+        guard !id.isEmpty else { return }
+        cloudAvailabilityCache.setValue(false, for: id)
+    }
+
+    nonisolated static func computeMonthlyProgress(
+        monthBuckets: [MonthBucket],
+        assetIDsByMonth: [String: [String]],
+        seenIDs: Set<String>
+    ) -> [MonthlyProgress] {
+        monthBuckets.map { bucket in
+            let ids = assetIDsByMonth[bucket.id] ?? []
+            let total = ids.isEmpty ? max(0, bucket.count) : ids.count
+            let reviewedRaw = ids.reduce(0) { $0 + (seenIDs.contains($1) ? 1 : 0) }
+            let reviewed = min(max(0, reviewedRaw), total)
+            return MonthlyProgress(
+                year: bucket.year,
+                month: bucket.month,
+                totalCount: total,
+                reviewedCount: reviewed
+            )
+        }
+    }
+
+    func fetchMonthlyProgress(isVideo: Bool, seenIDs: Set<String>) async -> [MonthlyProgress] {
+        guard authorizationState.canReadAssets else { return [] }
+        let capturedSeen = seenIDs
+
+        return await Task.detached(priority: .userInitiated) { () -> [MonthlyProgress] in
+            let options = PHFetchOptions()
+            options.predicate = NSPredicate(format: "creationDate != nil")
+            let result = PHAsset.fetchAssets(with: isVideo ? .video : .image, options: options)
+
+            let calendar = Calendar.current
+            let posix = Locale(identifier: "en_US_POSIX")
+            var bucketsByKey: [Int: (year: Int, month: Int, ids: [String])] = [:]
+
+            result.enumerateObjects { asset, _, _ in
+                guard let date = asset.creationDate else { return }
+                let comps = calendar.dateComponents([.year, .month], from: date)
+                guard let year = comps.year, let month = comps.month, (1...12).contains(month) else { return }
+                let key = year * 100 + month
+                var entry = bucketsByKey[key] ?? (year, month, [])
+                entry.ids.append(asset.localIdentifier)
+                bucketsByKey[key] = entry
+            }
+
+            let sortedKeys = bucketsByKey.keys.sorted(by: >)
+            var monthBuckets: [MonthBucket] = []
+            var idsByMonth: [String: [String]] = [:]
+            monthBuckets.reserveCapacity(sortedKeys.count)
+            idsByMonth.reserveCapacity(sortedKeys.count)
+
+            for key in sortedKeys {
+                guard let entry = bucketsByKey[key] else { continue }
+                let monthKey = String(format: "%04d-%02d", locale: posix, entry.year, entry.month)
+                monthBuckets.append(MonthBucket(year: entry.year, month: entry.month, count: entry.ids.count))
+                idsByMonth[monthKey] = entry.ids
+            }
+
+            return Self.computeMonthlyProgress(
+                monthBuckets: monthBuckets,
+                assetIDsByMonth: idsByMonth,
+                seenIDs: capturedSeen
+            )
+        }.value
+    }
+
+    func fetchCompressionCandidates(
+        isVideo: Bool,
+        excludedAssetIDs: Set<String> = [],
+        limit: Int = 200
+    ) async -> [MediaItem] {
+        guard authorizationState.canReadAssets, limit > 0 else { return [] }
+        let cache = fileSizeCache
+
+        return await Task.detached(priority: .userInitiated) { () -> [MediaItem] in
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            options.fetchLimit = 600
+            let result = PHAsset.fetchAssets(with: isVideo ? .video : .image, options: options)
+
+            var sized: [(asset: PHAsset, bytes: Int64)] = []
+            result.enumerateObjects { asset, _, _ in
+                let id = asset.localIdentifier
+                if !excludedAssetIDs.isEmpty && excludedAssetIDs.contains(id) {
+                    return
+                }
+                if !isVideo && (asset.mediaSubtypes.contains(.photoScreenshot) || asset.mediaSubtypes.contains(.photoLive)) {
+                    return
+                }
+
+                let bytes: Int64
+                if let cached = cache.value(for: id) {
+                    bytes = cached
+                } else {
+                    let resources = PHAssetResource.assetResources(for: asset)
+                    let computed = Self.computeEstimatedBytes(from: resources, isVideo: isVideo)
+                    if computed > 0 {
+                        cache.setValue(computed, for: id)
+                    }
+                    bytes = computed
+                }
+
+                if bytes > 0 {
+                    sized.append((asset: asset, bytes: bytes))
+                }
+            }
+
+            sized.sort { $0.bytes > $1.bytes }
+            return sized.prefix(limit).map { pair in
+                MediaItem(
+                    asset: pair.asset,
+                    category: isVideo ? .videos : Self.inferCategory(for: pair.asset),
+                    estimatedBytes: pair.bytes
+                )
+            }
+        }.value
+    }
+
+    func fetchOnThisDayHistoryAsync(referenceDate: Date = Date()) async -> [MediaItem] {
+        guard authorizationState.canReadAssets else { return [] }
+        let cache = fileSizeCache
+
+        return await Task.detached(priority: .userInitiated) { () -> [MediaItem] in
+            Self.collectOnThisDayItems(referenceDate: referenceDate, cache: cache)
+        }.value
+    }
+
+    func fetchAvailableDeviceModels(limit: Int = 400) async -> [String] {
+        guard authorizationState.canReadAssets, limit > 0 else { return [] }
+        let assets = await Task.detached(priority: .utility) { () -> [PHAsset] in
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            options.fetchLimit = limit
+            let result = PHAsset.fetchAssets(with: .image, options: options)
+            var list: [PHAsset] = []
+            list.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in
+                if !asset.mediaSubtypes.contains(.photoScreenshot) {
+                    list.append(asset)
+                }
+            }
+            return list
+        }.value
+
+        var models = Set<String>()
+        for asset in assets {
+            if Task.isCancelled { break }
+            if let data = await requestImageData(for: asset, allowNetwork: false) {
+                let exif = Self.extractExif(from: data)
+                if let model = exif.deviceModel, !model.isEmpty {
+                    models.insert(model)
+                }
+            }
+        }
+        return models.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
     func fetchOnThisDayHistory(referenceDate: Date = Date()) -> [MediaItem] {
         guard authorizationState.canReadAssets else { return [] }
+        return Self.collectOnThisDayItems(referenceDate: referenceDate, cache: fileSizeCache)
+    }
+
+    private nonisolated static func collectOnThisDayItems(
+        referenceDate: Date,
+        cache: FileSizeCache
+    ) -> [MediaItem] {
         let calendar = Calendar.current
         let refComps = calendar.dateComponents([.year, .month, .day], from: referenceDate)
         guard let refYear = refComps.year,
@@ -474,7 +640,6 @@ final class PhotoLibraryService: ObservableObject {
             return lhs.date < rhs.date
         }
 
-        let cache = fileSizeCache
         return matches.map { entry in
             MediaItem(
                 asset: entry.asset,
@@ -752,7 +917,7 @@ final class PhotoLibraryService: ObservableObject {
         return PHAsset.fetchAssets(in: collection, options: options)
     }
 
-    private static func inferCategory(for asset: PHAsset) -> MediaCategory {
+    private nonisolated static func inferCategory(for asset: PHAsset) -> MediaCategory {
         if asset.mediaType == .video {
             return .videos
         }
@@ -927,8 +1092,11 @@ final class PhotoLibraryService: ObservableObject {
         }
     }
 
-    func requestShareItems(for asset: PHAsset) async -> [Any] {
+    func requestShareItems(for asset: PHAsset, privacyStrip: Bool = false) async -> [Any] {
         guard !Task.isCancelled else { return [] }
+        if privacyStrip {
+            return await PrivacyShareService.exportCleanShareItems(for: asset)
+        }
 
         let resources = await Task.detached(priority: .utility) { () -> [PHAssetResource] in
             let shareRoot = FileManager.default.temporaryDirectory
