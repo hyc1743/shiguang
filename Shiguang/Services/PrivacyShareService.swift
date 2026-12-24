@@ -95,15 +95,33 @@ enum PrivacyShareService {
         }.value
     }
 
+    private static func determineCompatibility(
+        preset: String,
+        asset: AVAsset,
+        outputFileType: AVFileType
+    ) async -> Bool {
+        let once = ResumeOnce<Bool>()
+        return await withCheckedContinuation { continuation in
+            once.attach(continuation)
+            AVAssetExportSession.determineCompatibility(
+                ofExportPreset: preset,
+                with: asset,
+                outputFileType: outputFileType
+            ) { compatible in
+                once.resume(returning: compatible)
+            }
+        }
+    }
+
     private static func exportCleanVideo(asset: PHAsset, shareRoot: URL) async -> URL? {
         guard let avAsset = await requestAVAsset(for: asset), !Task.isCancelled else {
             return nil
         }
 
         let preset: String
-        if await AVAssetExportSession.determineCompatibility(
-            ofExportPreset: AVAssetExportPresetPassthrough,
-            with: avAsset,
+        if await determineCompatibility(
+            preset: AVAssetExportPresetPassthrough,
+            asset: avAsset,
             outputFileType: .mp4
         ) {
             preset = AVAssetExportPresetPassthrough

@@ -28,7 +28,15 @@ jobs:
           ls /Applications | grep -i xcode || true
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          if command -v xcodegen >/dev/null 2>&1; then
+            xcodegen --version
+            exit 0
+          fi
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip && \
+            unzip -q -o /tmp/xcodegen.zip -d /tmp/ && \
+            echo "/tmp/xcodegen/bin" >> "$GITHUB_PATH" && \
+            /tmp/xcodegen/bin/xcodegen --version || brew install xcodegen
 
       - name: Generate Xcode project
         run: xcodegen generate
