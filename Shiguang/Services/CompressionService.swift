@@ -52,11 +52,7 @@ enum CompressionService {
 
         var chosenPreset: String?
         for candidate in candidates {
-            if await AVAssetExportSession.determineCompatibility(
-                ofExportPreset: candidate,
-                with: avAsset,
-                outputFileType: .mp4
-            ) {
+            if await determineCompatibility(preset: candidate, asset: avAsset, outputFileType: .mp4) {
                 chosenPreset = candidate
                 break
             }
@@ -340,6 +336,24 @@ enum CompressionService {
     }
 
     // MARK: - Helpers
+
+    private nonisolated static func determineCompatibility(
+        preset: String,
+        asset: AVAsset,
+        outputFileType: AVFileType
+    ) async -> Bool {
+        let once = ResumeOnce<Bool>()
+        return await withCheckedContinuation { continuation in
+            once.attach(continuation)
+            AVAssetExportSession.determineCompatibility(
+                ofExportPreset: preset,
+                with: asset,
+                outputFileType: outputFileType
+            ) { compatible in
+                once.resume(returning: compatible)
+            }
+        }
+    }
 
     private static func fetchEditableContainingAlbums(for asset: PHAsset) -> [PHAssetCollection] {
         let collections = PHAssetCollection.fetchAssetCollectionsContaining(asset, with: .album, options: nil)

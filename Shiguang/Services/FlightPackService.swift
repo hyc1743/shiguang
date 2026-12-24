@@ -1052,15 +1052,33 @@ final class FlightPackService: ObservableObject {
         }
     }
 
+    private nonisolated static func determineCompatibility(
+        preset: String,
+        asset: AVAsset,
+        outputFileType: AVFileType
+    ) async -> Bool {
+        let once = ResumeOnce<Bool>()
+        return await withCheckedContinuation { continuation in
+            once.attach(continuation)
+            AVAssetExportSession.determineCompatibility(
+                ofExportPreset: preset,
+                with: asset,
+                outputFileType: outputFileType
+            ) { compatible in
+                once.resume(returning: compatible)
+            }
+        }
+    }
+
     private nonisolated static func exportCompressed720pVideo(asset: PHAsset, to fileURL: URL) async -> Int64 {
         guard !Task.isCancelled else { return 0 }
 
         let avAsset = await requestAVAsset(for: asset)
         guard let avAsset, !Task.isCancelled else { return 0 }
 
-        let is720pCompatible = await AVAssetExportSession.determineCompatibility(
-            ofExportPreset: AVAssetExportPreset1280x720,
-            with: avAsset,
+        let is720pCompatible = await determineCompatibility(
+            preset: AVAssetExportPreset1280x720,
+            asset: avAsset,
             outputFileType: .mp4
         )
         let preset = is720pCompatible ? AVAssetExportPreset1280x720 : AVAssetExportPresetMediumQuality
@@ -1074,7 +1092,7 @@ final class FlightPackService: ObservableObject {
         try? fm.removeItem(at: tempURL)
 
         session.outputURL = tempURL
-        session.outputFileType = .mp4
+        session.outputFileType = AVFileType.mp4
         session.shouldOptimizeForNetworkUse = true
 
         let exportBox = ExportSessionBox(session: session)
