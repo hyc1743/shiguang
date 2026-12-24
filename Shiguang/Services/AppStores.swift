@@ -22,6 +22,7 @@ final class SettingsStore: ObservableObject {
         static let videoReviewScope = "shiguang.settings.videoReviewScope"
         static let videoFilterMode = "shiguang.settings.videoFilterMode"
         static let videoSortMode = "shiguang.settings.videoSortMode"
+        static let suppressPostDeletePhotosPrompt = "shiguang.settings.suppressPostDeletePhotosPrompt"
     }
 
     private let defaults: UserDefaults
@@ -159,6 +160,13 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    @Published var suppressPostDeletePhotosPrompt: Bool {
+        didSet {
+            guard !isRestoring else { return }
+            defaults.set(suppressPostDeletePhotosPrompt, forKey: Keys.suppressPostDeletePhotosPrompt)
+        }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -240,6 +248,8 @@ final class SettingsStore: ObservableObject {
         } else {
             self.videoSortMode = .random
         }
+
+        self.suppressPostDeletePhotosPrompt = (defaults.object(forKey: Keys.suppressPostDeletePhotosPrompt) as? Bool) ?? false
     }
 
     func markAlbumUsed(_ id: String) {
@@ -268,6 +278,7 @@ final class SettingsStore: ObservableObject {
         videoReviewScope = .all
         videoFilterMode = .all
         videoSortMode = .random
+        suppressPostDeletePhotosPrompt = false
         isRestoring = false
 
         defaults.set(photoBatchSize, forKey: Keys.photoBatchSize)
@@ -284,6 +295,7 @@ final class SettingsStore: ObservableObject {
         saveJSON(videoReviewScope, forKey: Keys.videoReviewScope)
         defaults.set(videoFilterMode.rawValue, forKey: Keys.videoFilterMode)
         defaults.set(videoSortMode.rawValue, forKey: Keys.videoSortMode)
+        defaults.set(suppressPostDeletePhotosPrompt, forKey: Keys.suppressPostDeletePhotosPrompt)
     }
 
     private func saveJSON<T: Encodable>(_ value: T, forKey key: String) {

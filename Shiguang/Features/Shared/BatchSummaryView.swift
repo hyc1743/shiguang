@@ -19,7 +19,8 @@ struct BatchSummaryView: View {
     @State private var statusMessage: String? = nil
     @State private var statusIsError: Bool = false
     @State private var showClearAlert: Bool = false
-    @State private var showDeletedReminderAlert: Bool = false
+    @State private var showPostDeletePrompt: Bool = false
+    @State private var dontAskAgain: Bool = false
     @State private var lastDeletedCount: Int = 0
     @State private var sizeEstimationTask: Task<Void, Never>? = nil
 
@@ -86,8 +87,14 @@ struct BatchSummaryView: View {
             if !isLoading && trashStore.count > 0 && !items.isEmpty {
                 stickyActionBar
             }
+
+            if showPostDeletePrompt {
+                postDeletePromptOverlay
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .zIndex(20)
+            }
         }
-        .interactiveDismissDisabled(isDeleting)
+        .interactiveDismissDisabled(isDeleting || showPostDeletePrompt)
         .task {
             await loadPendingItems(showSpinner: true)
         }
@@ -113,18 +120,120 @@ struct BatchSummaryView: View {
         } message: {
             Text("将清空当前待删列表中的 \(trashStore.count) 项，所有照片与视频都会保留在相册中。")
         }
-        .alert("已移至「最近删除」", isPresented: $showDeletedReminderAlert) {
-            Button("前往系统相册") {
-                if let url = URL(string: "photos-redirect://") {
-                    openURL(url)
+    }
+
+    private var postDeletePromptOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.6)
+                .ignoresSafeArea()
+
+            VStack(spacing: 16) {
+                ZStack {
+                    Circle()
+                        .fill(DesignTokens.freedLime.opacity(0.16))
+                        .frame(width: 54, height: 54)
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundColor(DesignTokens.freedLime)
                 }
-                onConfirmSuccess()
+
+                VStack(spacing: 6) {
+                    Text("已移至「最近删除」")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(DesignTokens.textPrimary)
+                        .multilineTextAlignment(.center)
+
+                    Text("是否前往系统相册清空「最近删除」以释放空间？")
+                        .font(.system(size: 13.5))
+                        .foregroundColor(DesignTokens.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(3)
+                }
+
+                Button {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    dontAskAgain.toggle()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: dontAskAgain ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundColor(dontAskAgain ? DesignTokens.accentIndigo : DesignTokens.textSecondary)
+                        Text("勾选之后无需确认")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundColor(DesignTokens.textSecondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                HStack(spacing: 10) {
+                    Button {
+                        if dontAskAgain {
+                            settingsStore.suppressPostDeletePhotosPrompt = true
+                        }
+                        showPostDeletePrompt = false
+                        onConfirmSuccess()
+                    } label: {
+                        Text("留在拾光")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(DesignTokens.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(Capsule().fill(DesignTokens.surfaceElevated))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        if dontAskAgain {
+                            settingsStore.suppressPostDeletePhotosPrompt = true
+                        }
+                        if let url = URL(string: "photos-redirect://") {
+                            openURL(url)
+                        }
+                        showPostDeletePrompt = false
+                        onConfirmSuccess()
+                    } label: {
+                        Text("返回相册")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(Capsule().fill(DesignTokens.accentIndigo))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            Button("知道了", role: .cancel) {
-                onConfirmSuccess()
+            .padding(22)
+            .frame(maxWidth: 330)
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(Color(hex: 0x15151E).opacity(0.88))
+                }
             }
-        } message: {
-            Text("已将 \(lastDeletedCount) 项移至系统「最近删除」（30 天可恢复）。前往系统相册清空后可立即释放可用空间。")
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(DesignTokens.glassBorder, lineWidth: 0.9)
+            )
+            .shadow(color: Color.black.opacity(0.5), radius: 28, x: 0, y: 12)
+            .padding(.horizontal, 24)
         }
     }
 
@@ -520,8 +629,13 @@ struct BatchSummaryView: View {
                 if result.failedCount > 0 {
                     statusIsError = true
                     statusMessage = "已移至系统「最近删除」\(result.deletedIDs.count) 项（30 天可恢复），有 \(result.failedCount) 项未能删除并已保留"
+                } else if settingsStore.suppressPostDeletePhotosPrompt {
+                    onConfirmSuccess()
                 } else {
-                    showDeletedReminderAlert = true
+                    dontAskAgain = false
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        showPostDeletePrompt = true
+                    }
                 }
             } else {
                 statusIsError = result.failedCount > 0

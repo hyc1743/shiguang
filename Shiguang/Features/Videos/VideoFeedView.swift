@@ -1483,70 +1483,34 @@ struct VideoFeedView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 18) {
-                ZStack {
-                    Circle()
-                        .fill(DesignTokens.accentIndigo.opacity(0.22))
-                        .frame(width: 82, height: 82)
-                        .overlay(
-                            Circle()
-                                .stroke(DesignTokens.accentIndigo.opacity(0.45), lineWidth: 1)
-                        )
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 32, weight: .bold))
-                        .foregroundColor(.white)
-                }
-
-                VStack(spacing: 8) {
-                    Text("本组视频已回顾完")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundColor(DesignTokens.textPrimary)
-
-                    Text("轻松刷完这一组，随时再来发现更多回忆")
-                        .font(.system(size: 14))
-                        .foregroundColor(DesignTokens.textSecondary)
-                }
-
-                HStack(spacing: 12) {
-                    summaryMetricPill(
-                        icon: "eye.fill",
-                        color: DesignTokens.accentBlue,
-                        value: "\(viewedIDsInBatch.count)",
-                        title: "已回顾"
-                    )
-                    summaryMetricPill(
-                        icon: "heart.fill",
-                        color: DesignTokens.favoriteRed,
-                        value: "\(favoritedIDsInBatch.count)",
-                        title: "已收藏"
-                    )
-                    summaryMetricPill(
-                        icon: "trash.fill",
-                        color: DesignTokens.destructiveRed,
-                        value: "\(deletedIDsInBatch.count)",
-                        title: "待删除"
-                    )
-                }
-                .padding(.horizontal, 20)
+            VStack(spacing: 24) {
+                Text("本组完成")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundColor(DesignTokens.textPrimary)
 
                 VStack(spacing: 12) {
-                    if trashStore.count > 0 {
-                        Button {
-                            HapticService.impact(.medium, enabled: settingsStore.hapticsEnabled)
-                            onOpenTrashSummary("本组完成")
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "trash.fill")
-                                Text("查看待删并确认（\(trashStore.count) 项）")
-                            }
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 50)
-                            .background(DesignTokens.destructiveRed)
-                            .clipShape(Capsule())
+                    let hasPendingTrash = trashStore.count > 0
+                    Button {
+                        HapticService.impact(.medium, enabled: settingsStore.hapticsEnabled)
+                        onOpenTrashSummary("本组完成")
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "trash.fill")
+                            Text(hasPendingTrash ? "查看待删并确认（\(trashStore.count)）" : "查看待删并确认")
                         }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .background(hasPendingTrash ? DesignTokens.destructiveRed : DesignTokens.surfaceElevated)
+                        .overlay(
+                            Capsule()
+                                .stroke(DesignTokens.glassBorder, lineWidth: hasPendingTrash ? 0 : 1)
+                        )
+                        .clipShape(Capsule())
                     }
+                    .disabled(!hasPendingTrash)
+                    .opacity(hasPendingTrash ? 1 : 0.45)
 
                     Button {
                         HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
@@ -1554,7 +1518,7 @@ struct VideoFeedView: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "sparkles")
-                            Text("再来一组视频")
+                            Text("抽取下一组")
                         }
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(.white)
@@ -1563,48 +1527,12 @@ struct VideoFeedView: View {
                         .background(DesignTokens.accentIndigo)
                         .clipShape(Capsule())
                     }
-
-                    if !undoStack.isEmpty {
-                        Button {
-                            undoLastDelete()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "arrow.uturn.backward")
-                                Text("撤销上一个删除")
-                            }
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(DesignTokens.textSecondary)
-                            .padding(.top, 4)
-                        }
-                    }
                 }
                 .padding(.horizontal, 28)
             }
             .padding(.top, safeTop + 56)
             .padding(.bottom, safeBottom + tabBarClearance + 16)
         }
-    }
-
-    private func summaryMetricPill(icon: String, color: Color, value: String, title: String) -> some View {
-        VStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(color)
-            Text(value)
-                .font(.system(size: 20, weight: .bold).monospacedDigit())
-                .foregroundColor(DesignTokens.textPrimary)
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(DesignTokens.textSecondary)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 14)
-        .background(DesignTokens.surfaceElevated.opacity(0.88))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(DesignTokens.glassBorder, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     // MARK: - Vertical Paging Gesture

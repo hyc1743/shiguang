@@ -333,6 +333,8 @@ struct SettingsSheet: View {
                 divider
                 toggleRow(title: "无痕分享（去定位/EXIF）", icon: "lock.shield.fill", isOn: $settingsStore.featureFlags.privacyShareEnabled)
                 divider
+                toggleRow(title: "删除后提示返回相册", icon: "photo.on.rectangle", isOn: postDeletePromptBinding)
+                divider
                 toggleRow(title: "沉浸/视频允许横屏", icon: "rectangle.landscape.rotate", isOn: $settingsStore.featureFlags.landscapeViewerEnabled)
                 divider
                 Toggle(isOn: reminderToggleBinding) {
@@ -372,6 +374,15 @@ struct SettingsSheet: View {
                 }
             }
         }
+    }
+
+    private var postDeletePromptBinding: Binding<Bool> {
+        Binding<Bool>(
+            get: { !settingsStore.suppressPostDeletePhotosPrompt },
+            set: { shouldPrompt in
+                settingsStore.suppressPostDeletePhotosPrompt = !shouldPrompt
+            }
+        )
     }
 
     private var reminderToggleBinding: Binding<Bool> {

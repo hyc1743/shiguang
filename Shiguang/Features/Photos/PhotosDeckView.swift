@@ -5,6 +5,7 @@ import UIKit
 
 struct PhotosDeckView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
     @EnvironmentObject private var photoService: PhotoLibraryService
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var statsStore: StatsStore
@@ -21,27 +22,25 @@ struct PhotosDeckView: View {
     let onOpenTrashSummary: (String) -> Void
     let onOpenFlightMode: (() -> Void)?
 
+    @StateObject private var imageCache = PhotoDeckImageCache()
+
     @State private var selectedCategory: MediaCategory = .photos
     @State private var batch: [MediaItem] = []
     @State private var batchID: UUID = UUID()
     @State private var currentIndex: Int = 0
     @State private var undoStack: [UndoRecord] = []
     @State private var batchViewedIDs: Set<String> = []
-    @State private var batchFavoritedIDs: Set<String> = []
-    @State private var batchDeletedIDs: Set<String> = []
     @State private var favoriteInFlightIDs: Set<String> = []
+    @State private var lastStageSize: CGSize = .zero
 
-    @State private var ambientColors: [Color] = PhotosDeckView.defaultAmbientColors
-    @State private var dominantColorCache: [String: [Color]] = [:]
-    @State private var activePreviewImage: UIImage? = nil
-
-    @State private var isImmersionActive: Bool = false
-    @State private var immersionItem: MediaItem? = nil
-    @State private var immersionImage: UIImage? = nil
-    @State private var immersionDismissOffset: CGFloat = 0
-    @State private var immersionLoadFailed: Bool = false
-    @State private var immersionRetryToken: Int = 0
-    @State private var immersionAllowOneTimeNetwork: Bool = false
+    @State private var isZenMode: Bool = false
+    @State private var isZoomOverlayActive: Bool = false
+    @State private var zoomItem: MediaItem? = nil
+    @State private var zoomImage: UIImage? = nil
+    @State private var zoomDismissOffset: CGFloat = 0
+    @State private var zoomLoadFailed: Bool = false
+    @State private var zoomRetryToken: Int = 0
+    @State private var zoomAllowOneTimeNetwork: Bool = false
     @State private var liveStopSignal: UUID? = nil
 
     @State private var showScopeSheet: Bool = false
@@ -59,21 +58,11 @@ struct PhotosDeckView: View {
     @State private var toastMessage: String? = nil
     @State private var toastTask: Task<Void, Never>? = nil
 
-    @State private var cachedAssets: [PHAsset] = []
-    @State private var cachedTargetSize: CGSize = CGSize(width: 1080, height: 1440)
     @State private var isLoadingBatch: Bool = false
     @State private var hasLoadedInitialBatch: Bool = false
-    @State private var showLimitedBanner: Bool = true
-
     @State private var undoEvent: CardUndoEvent? = nil
     @State private var showCompletionOverlay: Bool = false
     @State private var completionTask: Task<Void, Never>? = nil
-
-    private static let defaultAmbientColors: [Color] = [
-        Color(red: 0.16, green: 0.18, blue: 0.34),
-        Color(red: 0.09, green: 0.11, blue: 0.22),
-        DesignTokens.canvasBackground
-    ]
 
     private enum UndoAction {
         case deleted
@@ -112,23 +101,8 @@ struct PhotosDeckView: View {
         self.onOpenFlightMode = onOpenFlightMode
     }
 
-    private var isLivePlaybackAllowed: Bool {
-        isActiveTab &&
-            !isSuspendedByModal &&
-            !isImmersionActive &&
-            !showScopeSheet &&
-            albumPickerTarget == nil &&
-            scenePhase == .active &&
-            detailItem == nil &&
-            sharePayload == nil
-    }
-
-    private var hasActiveScopeOrSort: Bool {
-        !settingsStore.photoReviewScope.isAll || settingsStore.photoSortMode != .random
-    }
-
     private var currentItem: MediaItem? {
-        guard currentIndex >= 0, currentIndex < batch.count else { return nil }
+        guard batch.indices.contains(currentIndex) else { return nil }
         return batch[currentIndex]
     }
 
@@ -136,10 +110,21 @@ struct PhotosDeckView: View {
         hasLoadedInitialBatch && !batch.isEmpty && currentIndex >= batch.count
     }
 
+    private var isLivePlaybackAllowed: Bool {
+        isActiveTab &&
+            !isSuspendedByModal &&
+            !isZoomOverlayActive &&
+            !showScopeSheet &&
+            albumPickerTarget == nil &&
+            scenePhase == .active &&
+            detailItem == nil &&
+            sharePayload == nil
+    }
+
     private var progressFraction: Double {
         guard !batch.isEmpty else { return 0 }
         let displayed = min(currentIndex + 1, batch.count)
-        return Double(displayed) / Double(batch.count)
+        return max(0, min(1, Double(displayed) / Double(batch.count)))
     }
 
     private var progressText: String {
@@ -150,60 +135,38 @@ struct PhotosDeckView: View {
 
     var body: some View {
         ZStack {
-            ambientBackdrop
+            Color.black
                 .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                if !isImmersionActive {
-                    topBar
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 10)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
+            // Full-bleed edge-to-edge photo stage covering the entire physical screen.
+            GeometryReader { fullProxy in
+                let fullSize = fullProxy.size
+                deckStage(stageSize: fullSize)
+                    .frame(width: fullSize.width, height: fullSize.height)
+                    .onAppear {
+                        if lastStageSize != fullSize {
+                            lastStageSize = fullSize
+                            refreshCacheWindow(stageSize: fullSize)
+                        }
+                    }
+                    .onChange(of: fullSize) { newSize in
+                        lastStageSize = newSize
+                        refreshCacheWindow(stageSize: newSize)
+                    }
+            }
+            .ignoresSafeArea()
 
-                if flightPackService.isFlightModeActive && !isImmersionActive {
-                    flightModeStatusPill
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                        .transition(.opacity)
+            // Minimal top safe-area chrome (hidden completely in Zen Mode & Zoom overlay).
+            if !isZenMode && !isZoomOverlayActive {
+                VStack(spacing: 0) {
+                    topChrome
+                    Spacer(minLength: 0)
                 }
-
-                if !flightPackService.isFlightModeActive && photoService.authorizationState == .limited && showLimitedBanner && !isImmersionActive {
-                    limitedLibraryBanner
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                        .transition(.opacity)
-                }
-
-                if !flightPackService.isFlightModeActive && hasActiveScopeOrSort && !isImmersionActive {
-                    activeScopeChip
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                        .transition(.opacity)
-                }
-
-                deckContentArea
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.horizontal, 14)
-
-                if !isImmersionActive && settingsStore.showGestureHints && currentItem != nil {
-                    Text("上滑删除 · 左右切换 · 下滑详情 · 双击收藏")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(DesignTokens.textTertiary)
-                        .padding(.top, 10)
-                        .padding(.bottom, 2)
-                        .transition(.opacity)
-                }
-
-                // Clearance for the floating tab bar owned by RootView.
-                if !isImmersionActive {
-                    Color.clear
-                        .frame(height: 82)
-                }
+                .transition(.opacity)
+                .zIndex(20)
             }
 
-            if let toastMessage, !isImmersionActive {
+            if let toastMessage, !isZoomOverlayActive {
                 VStack {
                     Spacer()
                     Text(toastMessage)
@@ -213,22 +176,22 @@ struct PhotosDeckView: View {
                         .padding(.vertical, 9)
                         .background(
                             Capsule()
-                                .fill(Color.black.opacity(0.72))
+                                .fill(Color.black.opacity(0.76))
                                 .overlay(
                                     Capsule()
                                         .stroke(DesignTokens.glassBorder, lineWidth: 0.8)
                                 )
                         )
                         .shadow(color: .black.opacity(0.35), radius: 12, x: 0, y: 6)
-                        .padding(.bottom, settingsStore.showGestureHints && currentItem != nil ? 114 : 96)
+                        .padding(.bottom, isZenMode ? 36 : 92)
                 }
                 .allowsHitTesting(false)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .zIndex(40)
             }
 
-            if isImmersionActive, let item = immersionItem {
-                immersionOverlay(for: item)
+            if isZoomOverlayActive, let item = zoomItem {
+                zoomOverlay(for: item)
                     .transition(.opacity)
                     .zIndex(60)
             }
@@ -246,10 +209,10 @@ struct PhotosDeckView: View {
         }
         .onChange(of: flightPackService.isFlightModeActive) { isActive in
             liveStopSignal = UUID()
-            stopAllCaching()
             autoAdvanceTask?.cancel()
             completionTask?.cancel()
             batchLoadTask?.cancel()
+            imageCache.clearAll()
             if !isActive && settingsStore.featureFlags.resumeProgressEnabled && tryRestorePersistedSession() {
                 return
             }
@@ -285,18 +248,22 @@ struct PhotosDeckView: View {
         }
         .onChange(of: isActiveTab) { active in
             if !active {
-                if isImmersionActive {
-                    exitImmersion()
+                if isZoomOverlayActive {
+                    exitZoomOverlay()
+                }
+                if isZenMode {
+                    isZenMode = false
+                    onImmersionChanged(false)
                 }
                 OrientationManager.shared.setLandscapeAllowed(false)
                 autoAdvanceTask?.cancel()
                 liveStopSignal = UUID()
-                stopAllCaching()
+                imageCache.clearAll()
             } else {
                 if batch.isEmpty && !isLoadingBatch && photoService.authorizationState.canReadAssets {
                     drawNewBatch(category: selectedCategory)
                 } else {
-                    updateCachingWindow()
+                    refreshCacheWindow()
                 }
             }
         }
@@ -332,12 +299,12 @@ struct PhotosDeckView: View {
             }
         }
         .onChange(of: settingsStore.featureFlags.dataSaverMode) { _ in
-            stopAllCaching()
-            updateCachingWindow()
+            imageCache.clearAll()
+            refreshCacheWindow()
         }
         .onDisappear {
             OrientationManager.shared.setLandscapeAllowed(false)
-            stopAllCaching()
+            imageCache.clearAll()
             toastTask?.cancel()
             completionTask?.cancel()
             autoAdvanceTask?.cancel()
@@ -383,54 +350,42 @@ struct PhotosDeckView: View {
         }
     }
 
-    private var ambientBackdrop: some View {
-        ZStack {
-            DesignTokens.canvasBackground
-
+    private var topChrome: some View {
+        VStack(spacing: 8) {
+            // Whisper-thin 2pt translucent progress hairline.
             GeometryReader { proxy in
-                let w = proxy.size.width
-                let h = proxy.size.height
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.18))
+                        .frame(height: 2)
 
-                Circle()
-                    .fill(ambientColors.indices.contains(0) ? ambientColors[0] : Self.defaultAmbientColors[0])
-                    .frame(width: w * 1.15, height: w * 1.15)
-                    .blur(radius: 95)
-                    .opacity(0.68)
-                    .offset(x: -w * 0.18, y: -h * 0.08)
-
-                Circle()
-                    .fill(ambientColors.indices.contains(1) ? ambientColors[1] : Self.defaultAmbientColors[1])
-                    .frame(width: w * 1.05, height: w * 1.05)
-                    .blur(radius: 105)
-                    .opacity(0.55)
-                    .offset(x: w * 0.25, y: h * 0.26)
-
-                Circle()
-                    .fill(ambientColors.indices.contains(2) ? ambientColors[2] : Self.defaultAmbientColors[2])
-                    .frame(width: w * 0.9, height: w * 0.9)
-                    .blur(radius: 90)
-                    .opacity(0.42)
-                    .offset(x: -w * 0.08, y: h * 0.56)
+                    Capsule()
+                        .fill(Color.white.opacity(0.85))
+                        .frame(width: max(0, proxy.size.width * progressFraction), height: 2)
+                        .animation(.easeOut(duration: 0.24), value: progressFraction)
+                }
             }
+            .frame(height: 2)
+            .padding(.horizontal, 14)
+            .padding(.top, 2)
 
-            LinearGradient(
-                colors: [
-                    Color.black.opacity(0.18),
-                    Color.black.opacity(0.32),
-                    DesignTokens.canvasBackground.opacity(0.86)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
-        .animation(.easeInOut(duration: 0.65), value: ambientColors)
-    }
-
-    private var topBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 CategoryMenuButton(
                     selectedCategory: selectedCategory,
+                    progressText: batch.isEmpty ? nil : progressText,
+                    isFlightModeActive: flightPackService.isFlightModeActive,
+                    canUndo: !undoStack.isEmpty,
+                    hasCurrentItem: currentItem != nil,
+                    isBookmarked: currentItem.map { bookmarkStore.contains($0.id) } ?? false,
+                    showBookmarkAction: settingsStore.featureFlags.bookmarkEnabled,
+                    showQuickAlbumArchive: settingsStore.featureFlags.quickAlbumArchiveEnabled,
+                    canConvertLiveToStill: (currentItem?.isLivePhoto ?? false)
+                        && settingsStore.featureFlags.liveToStillEnabled
+                        && !flightPackService.isFlightModeActive
+                        && !(currentItem.map { trashStore.contains($0.id) } ?? false),
+                    isConvertingLiveToStill: currentItem.map { convertingLiveToStillID == $0.id } ?? false,
+                    privacyShareEnabled: settingsStore.featureFlags.privacyShareEnabled,
+                    showManageLimitedLibrary: !flightPackService.isFlightModeActive && photoService.authorizationState == .limited,
                     onSelectCategory: { category in
                         guard category != selectedCategory else { return }
                         HapticService.selection(enabled: settingsStore.hapticsEnabled)
@@ -442,64 +397,49 @@ struct PhotosDeckView: View {
                         HapticService.selection(enabled: settingsStore.hapticsEnabled)
                         showScopeSheet = true
                     },
-                    onOpenFlightMode: settingsStore.featureFlags.flightModeEnabled ? onOpenFlightMode : nil
+                    onOpenFlightMode: settingsStore.featureFlags.flightModeEnabled ? onOpenFlightMode : nil,
+                    onUndo: { undoLastAction() },
+                    onShare: { prepareShareCurrentItem() },
+                    onArchiveAlbum: {
+                        guard let item = currentItem else { return }
+                        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                        albumPickerTarget = AlbumPickerPayload(assetIDs: [item.id])
+                    },
+                    onToggleBookmark: {
+                        guard let item = currentItem else { return }
+                        toggleBookmark(item: item)
+                    },
+                    onConvertLiveToStill: {
+                        guard let item = currentItem else { return }
+                        convertLiveToStill(item: item)
+                    },
+                    onZoomCurrent: {
+                        guard let item = currentItem else { return }
+                        enterZoomOverlay(for: item)
+                    },
+                    onOpenDetail: {
+                        guard let item = currentItem else { return }
+                        detailItem = item
+                    },
+                    onManageLimitedLibrary: {
+                        presentLimitedLibraryPicker()
+                    }
                 )
 
-                if !flightPackService.isFlightModeActive {
-                    Button {
-                        HapticService.selection(enabled: settingsStore.hapticsEnabled)
-                        showScopeSheet = true
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "line.3.horizontal.decrease")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(hasActiveScopeOrSort ? DesignTokens.accentBlue : DesignTokens.textPrimary)
-                                .glassCircle(size: 34)
+                Spacer(minLength: 4)
 
-                            if hasActiveScopeOrSort {
-                                Circle()
-                                    .fill(DesignTokens.accentBlue)
-                                    .frame(width: 7, height: 7)
-                                    .offset(x: -2, y: 2)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("筛选与排序")
+                // Whisper-small indicator only when swiped back onto an already queued item.
+                if let item = currentItem, trashStore.contains(item.id) {
+                    Image(systemName: "trash.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(DesignTokens.destructiveRed.opacity(0.9)))
+                        .accessibilityLabel("此照片已在待删列表")
                 }
-            }
 
-            // Center progress bar + compact index.
-            VStack(spacing: 4) {
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.white.opacity(0.14))
-                            .frame(height: 3.5)
+                Spacer(minLength: 4)
 
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: [DesignTokens.accentBlue, DesignTokens.accentIndigo],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: max(0, proxy.size.width * progressFraction), height: 3.5)
-                            .animation(.spring(response: 0.36, dampingFraction: 0.85), value: progressFraction)
-                    }
-                }
-                .frame(height: 4)
-
-                Text(progressText)
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundColor(DesignTokens.textSecondary)
-                    .lineLimit(1)
-            }
-            .frame(minWidth: 46, maxWidth: .infinity)
-            .padding(.horizontal, 2)
-
-            HStack(spacing: 8) {
                 if trashStore.count > 0 {
                     Button {
                         HapticService.selection(enabled: settingsStore.hapticsEnabled)
@@ -507,16 +447,16 @@ struct PhotosDeckView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "trash.fill")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                             Text("\(trashStore.count)")
-                                .font(.system(size: 13, weight: .bold).monospacedDigit())
+                                .font(.system(size: 12, weight: .bold).monospacedDigit())
                         }
                         .foregroundColor(.white)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 7)
                         .background(
                             Capsule()
-                                .fill(DesignTokens.destructiveRed.opacity(0.84))
+                                .fill(DesignTokens.destructiveRed.opacity(0.86))
                                 .overlay(
                                     Capsule()
                                         .stroke(Color.white.opacity(0.24), lineWidth: 0.7)
@@ -527,185 +467,41 @@ struct PhotosDeckView: View {
                     .transition(.scale.combined(with: .opacity))
                     .accessibilityLabel("待确认删除，共 \(trashStore.count) 项")
                 }
-
-                Button {
-                    prepareShareCurrentItem()
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Group {
-                            if isPreparingShare {
-                                ProgressView()
-                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                    .scaleEffect(0.75)
-                            } else {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundColor(currentItem == nil ? DesignTokens.textTertiary : DesignTokens.textPrimary)
-                            }
-                        }
-                        .glassCircle(size: 36)
-
-                        if settingsStore.featureFlags.privacyShareEnabled && !isPreparingShare {
-                            Image(systemName: "lock.shield.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(DesignTokens.freedLime)
-                                .background(Circle().fill(DesignTokens.canvasBackground).padding(-1))
-                                .offset(x: 2, y: -2)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(currentItem == nil || isPreparingShare)
-                .accessibilityLabel(settingsStore.featureFlags.privacyShareEnabled ? "无痕分享当前照片" : "分享当前照片")
             }
+            .padding(.horizontal, 14)
         }
-    }
-
-    private var flightModeStatusPill: some View {
-        Button {
-            HapticService.selection(enabled: settingsStore.hapticsEnabled)
-            onOpenFlightMode?()
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "airplane")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(DesignTokens.accentBlue)
-                Text("飞行模式")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(DesignTokens.textPrimary)
-                Text("· 离线 \(flightPackService.cachedPhotoCount) 张")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundColor(DesignTokens.textSecondary)
-                Spacer(minLength: 4)
-                Text("管理")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(DesignTokens.accentBlue)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(DesignTokens.textTertiary)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .glassCapsule()
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("飞行模式已开启，管理离线飞行包")
-    }
-
-    private var activeScopeChip: some View {
-        HStack(spacing: 6) {
-            Button {
-                HapticService.selection(enabled: settingsStore.hapticsEnabled)
-                showScopeSheet = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: settingsStore.photoSortMode.sfSymbol)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(DesignTokens.accentBlue)
-                    Text("\(settingsStore.photoReviewScope.displayName) · \(settingsStore.photoSortMode.displayName)")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(DesignTokens.textPrimary)
-                        .lineLimit(1)
-                }
-            }
-            .buttonStyle(.plain)
-
-            Spacer(minLength: 4)
-
-            Button {
-                HapticService.selection(enabled: settingsStore.hapticsEnabled)
-                settingsStore.photoReviewScope = .all
-                settingsStore.photoSortMode = .random
-                drawNewBatch(category: selectedCategory)
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 13))
-                    .foregroundColor(DesignTokens.textTertiary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("清除筛选条件")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .glassCapsule()
-    }
-
-    private var limitedLibraryBanner: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "photo.badge.plus")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(DesignTokens.accentBlue)
-            Text("当前仅访问部分照片")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(DesignTokens.textSecondary)
-
-            Spacer(minLength: 4)
-
-            Button {
-                presentLimitedLibraryPicker()
-            } label: {
-                Text("管理选择")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(DesignTokens.textPrimary)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    showLimitedBanner = false
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(DesignTokens.textTertiary)
-                    .padding(4)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭提示")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .glassCapsule()
     }
 
     @ViewBuilder
-    private var deckContentArea: some View {
+    private func deckStage(stageSize: CGSize) -> some View {
         if isLoadingBatch && batch.isEmpty {
             VStack(spacing: 14) {
                 ProgressView()
                     .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                Text("正在抽取\(selectedCategory.displayName)盲盒…")
+                Text("正在抽取\(selectedCategory.displayName)…")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(DesignTokens.textSecondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if batch.isEmpty {
             emptyCategoryCard
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ZStack {
                 if !showCompletionOverlay {
                     CardStackView(
+                        imageCache: imageCache,
                         items: batch,
                         currentIndex: currentIndex,
                         batchID: batchID,
-                        canUndo: !undoStack.isEmpty,
-                        queuedDeleteIDs: trashStore.idSet,
-                        bookmarkedIDs: bookmarkStore.bookmarkedIDs,
-                        showBookmarkAction: settingsStore.featureFlags.bookmarkEnabled,
+                        stageSize: stageSize,
+                        displayScale: displayScale,
                         isLivePlaybackAllowed: isLivePlaybackAllowed,
                         liveStopSignal: liveStopSignal,
-                        showICloudBadge: settingsStore.featureFlags.showICloudBadge,
-                        showFileSizeBadge: settingsStore.featureFlags.showFileSizeBadge,
-                        dataSaverMode: settingsStore.featureFlags.dataSaverMode,
-                        showQuickAlbumArchive: settingsStore.featureFlags.quickAlbumArchiveEnabled,
-                        showLiveToStillAction: settingsStore.featureFlags.liveToStillEnabled && !flightPackService.isFlightModeActive,
-                        convertingLiveToStillID: convertingLiveToStillID,
                         heartBurstTrigger: heartBurstTrigger,
                         hapticsEnabled: settingsStore.hapticsEnabled,
                         undoEvent: undoEvent,
-                        onImageLoaded: { id, image in
-                            handleImageLoaded(id: id, image: image)
-                        },
                         onDeleteCurrent: {
                             handleDeleteCurrent()
                         },
@@ -718,24 +514,25 @@ struct PhotosDeckView: View {
                         onToggleFavorite: { item in
                             toggleFavorite(item: item)
                         },
-                        onToggleBookmark: { item in
-                            toggleBookmark(item: item)
-                        },
-                        onArchiveItem: { item in
-                            HapticService.selection(enabled: settingsStore.hapticsEnabled)
-                            albumPickerTarget = AlbumPickerPayload(assetIDs: [item.id])
-                        },
-                        onConvertLiveToStill: { item in
-                            convertLiveToStill(item: item)
-                        },
-                        onTapUndo: {
-                            undoLastAction()
-                        },
                         onOpenDetail: { item in
                             detailItem = item
                         },
-                        onEnterImmersion: { item in
-                            enterImmersion(for: item)
+                        onToggleZenMode: {
+                            toggleZenMode()
+                        },
+                        onEnterZoom: { item in
+                            enterZoomOverlay(for: item)
+                        },
+                        onRetryItem: { item, overrideDataSaver in
+                            imageCache.retry(
+                                item: item,
+                                overrideDataSaver: overrideDataSaver,
+                                stageSize: stageSize,
+                                displayScale: displayScale,
+                                photoService: photoService,
+                                flightPackService: flightPackService,
+                                dataSaverMode: settingsStore.featureFlags.dataSaverMode
+                            )
                         },
                         onLivePhotoUnavailable: { blockedByDataSaver in
                             showToast(blockedByDataSaver ? "省流量模式下跳过云端实况" : "实况视频暂时无法加载")
@@ -744,147 +541,88 @@ struct PhotosDeckView: View {
                             showToast("飞行模式未离线动态")
                         }
                     )
-                    .padding(.bottom, 6)
                 }
 
                 if isBatchCompleted && showCompletionOverlay {
                     batchCompletedCard
+                        .padding(.horizontal, 28)
                         .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
             }
+            .frame(width: stageSize.width, height: stageSize.height)
         }
     }
 
     private var batchCompletedCard: some View {
-        let queuedFromThisBatch = batchDeletedIDs.intersection(trashStore.idSet).count
+        let hasTrash = trashStore.count > 0
 
-        return VStack(spacing: 22) {
-            ZStack {
-                Circle()
-                    .fill(DesignTokens.freedLime.opacity(0.16))
-                    .frame(width: 78, height: 78)
-                Circle()
-                    .stroke(DesignTokens.freedLime.opacity(0.45), lineWidth: 1.2)
-                    .frame(width: 78, height: 78)
+        return VStack(spacing: 24) {
+            VStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 38, weight: .semibold))
+                    .font(.system(size: 46, weight: .semibold))
                     .foregroundColor(DesignTokens.freedLime)
-            }
 
-            VStack(spacing: 6) {
                 Text("本组完成")
                     .font(.system(size: 26, weight: .bold))
                     .foregroundColor(DesignTokens.textPrimary)
-                Text("已回顾 \(selectedCategory.displayName) · 共 \(batch.count) 张")
+
+                Text("\(selectedCategory.displayName) · 共 \(batch.count) 张")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(DesignTokens.textSecondary)
             }
 
-            HStack(spacing: 12) {
-                summaryMetricTile(title: "已浏览", value: "\(batchViewedIDs.count)", tint: DesignTokens.accentBlue)
-                summaryMetricTile(title: "已收藏", value: "\(batchFavoritedIDs.count)", tint: DesignTokens.favoriteRed)
-                summaryMetricTile(title: "待删除", value: "\(queuedFromThisBatch)", tint: DesignTokens.destructiveRed)
-            }
-
             VStack(spacing: 12) {
-                if trashStore.count > 0 {
-                    Button {
-                        HapticService.impact(.medium, enabled: settingsStore.hapticsEnabled)
-                        onOpenTrashSummary("本组完成")
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "trash.fill")
-                                .font(.system(size: 15, weight: .semibold))
-                            Text("查看待删并确认 (\(trashStore.count))")
-                                .font(.system(size: 16, weight: .bold))
-                        }
-                        .foregroundColor(.white)
+                Button {
+                    HapticService.impact(.medium, enabled: settingsStore.hapticsEnabled)
+                    onOpenTrashSummary("本组完成")
+                } label: {
+                    Text(hasTrash ? "查看待删并确认 (\(trashStore.count))" : "查看待删并确认")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.white.opacity(hasTrash ? 1.0 : 0.45))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 15)
                         .background(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(DesignTokens.destructiveRed)
+                                .fill(hasTrash ? DesignTokens.destructiveRed : Color.white.opacity(0.10))
                         )
-                    }
-                    .buttonStyle(.plain)
                 }
+                .buttonStyle(.plain)
+                .disabled(!hasTrash)
 
                 Button {
                     HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
                     drawNewBatch(category: selectedCategory)
                 } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 15, weight: .semibold))
-                        Text("抽取下一组")
-                            .font(.system(size: 16, weight: .bold))
-                    }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 15)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [DesignTokens.accentBlue, DesignTokens.accentIndigo],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
+                    Text("抽取下一组")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 15)
+                        .background(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [DesignTokens.accentBlue, DesignTokens.accentIndigo],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
                                 )
-                            )
-                    )
+                        )
                 }
                 .buttonStyle(.plain)
-
-                if !undoStack.isEmpty {
-                    Button {
-                        undoLastAction()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("撤销上一张")
-                                .font(.system(size: 13, weight: .medium))
-                        }
-                        .foregroundColor(DesignTokens.textSecondary)
-                        .padding(.top, 4)
-                    }
-                    .buttonStyle(.plain)
-                }
             }
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 32)
         .background(
             RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(DesignTokens.surface.opacity(0.92))
+                .fill(DesignTokens.surface.opacity(0.94))
                 .overlay(
                     RoundedRectangle(cornerRadius: 28, style: .continuous)
                         .stroke(DesignTokens.glassBorder, lineWidth: 1)
                 )
         )
-        .shadow(color: .black.opacity(0.42), radius: 24, x: 0, y: 12)
-        .padding(.horizontal, 8)
-    }
-
-    private func summaryMetricTile(title: String, value: String, tint: Color) -> some View {
-        VStack(spacing: 6) {
-            Text(value)
-                .font(.system(size: 22, weight: .bold).monospacedDigit())
-                .foregroundColor(tint)
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(DesignTokens.textSecondary)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 14)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.white.opacity(0.06))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color.white.opacity(0.09), lineWidth: 0.7)
-                )
-        )
+        .shadow(color: .black.opacity(0.45), radius: 24, x: 0, y: 12)
     }
 
     private var emptyCategoryCard: some View {
@@ -931,10 +669,7 @@ struct PhotosDeckView: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 24)
                             .padding(.vertical, 12)
-                            .background(
-                                Capsule()
-                                    .fill(DesignTokens.accentIndigo)
-                            )
+                            .background(Capsule().fill(DesignTokens.accentIndigo))
                     }
                     .buttonStyle(.plain)
 
@@ -959,10 +694,7 @@ struct PhotosDeckView: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 28)
                             .padding(.vertical, 12)
-                            .background(
-                                Capsule()
-                                    .fill(DesignTokens.accentIndigo)
-                            )
+                            .background(Capsule().fill(DesignTokens.accentIndigo))
                     }
                     .buttonStyle(.plain)
 
@@ -984,49 +716,48 @@ struct PhotosDeckView: View {
         .frame(maxWidth: .infinity)
         .background(
             RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(DesignTokens.surface.opacity(0.9))
+                .fill(DesignTokens.surface.opacity(0.92))
                 .overlay(
                     RoundedRectangle(cornerRadius: 28, style: .continuous)
                         .stroke(DesignTokens.glassBorder, lineWidth: 0.9)
                 )
         )
-        .padding(.horizontal, 8)
     }
 
-    private func immersionOverlay(for item: MediaItem) -> some View {
-        let dragFade = max(0.0, 1.0 - Double(immersionDismissOffset / 320.0))
-        let dragScale = max(0.86, 1.0 - immersionDismissOffset / 1600.0)
+    private func zoomOverlay(for item: MediaItem) -> some View {
+        let dragFade = max(0.0, 1.0 - Double(zoomDismissOffset / 320.0))
+        let dragScale = max(0.86, 1.0 - zoomDismissOffset / 1600.0)
 
         return ZStack {
             Color.black
                 .opacity(dragFade)
                 .ignoresSafeArea()
 
-            if let displayImage = immersionImage ?? activePreviewImage {
+            if let displayImage = zoomImage ?? imageCache.image(for: item.id) {
                 ZoomableImageView(
                     image: displayImage,
                     imageID: item.id,
                     onSingleTap: {
-                        exitImmersion()
+                        exitZoomOverlay()
                     },
                     onDismissDragChanged: { offset in
                         if offset == 0 {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                immersionDismissOffset = 0
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                zoomDismissOffset = 0
                             }
                         } else {
-                            immersionDismissOffset = offset
+                            zoomDismissOffset = offset
                         }
                     },
                     onDismiss: {
-                        exitImmersion()
+                        exitZoomOverlay()
                     }
                 )
                 .scaleEffect(dragScale)
-                .offset(y: immersionDismissOffset)
+                .offset(y: zoomDismissOffset)
                 .ignoresSafeArea()
-            } else if immersionLoadFailed {
-                let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode && !immersionAllowOneTimeNetwork && !flightPackService.isFlightModeActive
+            } else if zoomLoadFailed {
+                let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode && !zoomAllowOneTimeNetwork && !flightPackService.isFlightModeActive
                 VStack(spacing: 14) {
                     Image(systemName: blockedByDataSaver ? "icloud.and.arrow.down" : "icloud.slash")
                         .font(.system(size: 40, weight: .light))
@@ -1045,10 +776,10 @@ struct PhotosDeckView: View {
                 .onTapGesture {
                     HapticService.selection(enabled: settingsStore.hapticsEnabled)
                     if blockedByDataSaver {
-                        immersionAllowOneTimeNetwork = true
+                        zoomAllowOneTimeNetwork = true
                     }
-                    immersionLoadFailed = false
-                    immersionRetryToken &+= 1
+                    zoomLoadFailed = false
+                    zoomRetryToken &+= 1
                 }
             } else {
                 ProgressView()
@@ -1060,7 +791,7 @@ struct PhotosDeckView: View {
                 HStack {
                     Spacer()
                     Button {
-                        exitImmersion()
+                        exitZoomOverlay()
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 14, weight: .bold))
@@ -1068,7 +799,7 @@ struct PhotosDeckView: View {
                             .glassCircle(size: 36)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("退出沉浸预览")
+                    .accessibilityLabel("退出放大预览")
                     .padding(.trailing, 16)
                     .padding(.top, 10)
                 }
@@ -1076,8 +807,8 @@ struct PhotosDeckView: View {
             }
             .opacity(dragFade)
         }
-        .task(id: "\(item.id)-\(immersionRetryToken)") {
-            await loadHighResolutionImmersionImage(for: item)
+        .task(id: "\(item.id)-\(zoomRetryToken)") {
+            await loadHighResolutionZoomImage(for: item)
         }
     }
 
@@ -1093,7 +824,6 @@ struct PhotosDeckView: View {
     }
 
     private func drawNewBatch(category: MediaCategory, autoAdvance: Bool = false) {
-        stopAllCaching()
         completionTask?.cancel()
         autoAdvanceTask?.cancel()
         batchLoadTask?.cancel()
@@ -1168,16 +898,12 @@ struct PhotosDeckView: View {
     }
 
     private func applyNewBatch(_ sampled: [MediaItem], autoAdvance: Bool) {
+        imageCache.clearAll()
         batch = sampled
         batchID = UUID()
         currentIndex = 0
         undoStack.removeAll()
         batchViewedIDs.removeAll()
-        batchFavoritedIDs.removeAll()
-        batchDeletedIDs.removeAll()
-        dominantColorCache.removeAll()
-        activePreviewImage = nil
-        ambientColors = Self.defaultAmbientColors
         undoEvent = nil
         completionTask?.cancel()
         autoAdvanceTask?.cancel()
@@ -1186,7 +912,7 @@ struct PhotosDeckView: View {
         isLoadingBatch = false
 
         if !sampled.isEmpty {
-            updateCachingWindow()
+            refreshCacheWindow()
             handleActiveCardChanged()
             persistSessionIfNeeded()
             if autoAdvance {
@@ -1244,6 +970,7 @@ struct PhotosDeckView: View {
             return false
         }
 
+        imageCache.clearAll()
         selectedCategory = restoredCategory
         settingsStore.photoReviewScope = session.scope
         settingsStore.photoSortMode = restoredSort
@@ -1252,17 +979,12 @@ struct PhotosDeckView: View {
         currentIndex = adjustedIndex
         undoStack.removeAll()
         batchViewedIDs.removeAll()
-        batchFavoritedIDs.removeAll()
-        batchDeletedIDs.removeAll()
-        dominantColorCache.removeAll()
-        activePreviewImage = nil
-        ambientColors = Self.defaultAmbientColors
         undoEvent = nil
         showCompletionOverlay = false
         hasLoadedInitialBatch = true
         isLoadingBatch = false
 
-        updateCachingWindow()
+        refreshCacheWindow()
         handleActiveCardChanged()
         persistSessionIfNeeded()
         showToast("已恢复上次进度")
@@ -1294,9 +1016,22 @@ struct PhotosDeckView: View {
         }
     }
 
+    private func refreshCacheWindow(stageSize: CGSize? = nil) {
+        let size = stageSize ?? lastStageSize
+        guard !batch.isEmpty, isActiveTab else { return }
+        imageCache.updateWindow(
+            items: batch,
+            currentIndex: currentIndex,
+            stageSize: size,
+            displayScale: displayScale,
+            photoService: photoService,
+            flightPackService: flightPackService,
+            dataSaverMode: settingsStore.featureFlags.dataSaverMode
+        )
+    }
+
     private func handleActiveCardChanged() {
-        updateCachingWindow()
-        activePreviewImage = nil
+        refreshCacheWindow()
 
         guard let item = currentItem else {
             completionTask?.cancel()
@@ -1307,7 +1042,7 @@ struct PhotosDeckView: View {
                 }
                 if settingsStore.featureFlags.continuousReviewMode && !flightPackService.isFlightModeActive {
                     autoAdvanceTask = Task {
-                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        try? await Task.sleep(nanoseconds: 200_000_000)
                         guard !Task.isCancelled else { return }
                         await MainActor.run {
                             if isActiveTab && isBatchCompleted && settingsStore.featureFlags.continuousReviewMode && !flightPackService.isFlightModeActive {
@@ -1317,11 +1052,11 @@ struct PhotosDeckView: View {
                     }
                 } else {
                     completionTask = Task {
-                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        try? await Task.sleep(nanoseconds: 120_000_000)
                         guard !Task.isCancelled else { return }
                         await MainActor.run {
                             if isBatchCompleted {
-                                withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                                     showCompletionOverlay = true
                                 }
                             }
@@ -1340,10 +1075,6 @@ struct PhotosDeckView: View {
             batchViewedIDs.insert(item.id)
             statsStore.recordViewed(bucket: item.category.statBucket)
             seenStore.markSeen(item.id)
-        }
-
-        if let cachedColors = dominantColorCache[item.id] ?? flightPackService.cachedDominantColors(for: item.id) {
-            ambientColors = cachedColors
         }
 
         if item.estimatedBytes == 0 && !flightPackService.isFlightModeActive {
@@ -1414,36 +1145,14 @@ struct PhotosDeckView: View {
             if newActiveID != previousActiveID {
                 handleActiveCardChanged()
             } else {
-                updateCachingWindow()
+                refreshCacheWindow()
             }
         } else {
             batch = newBatch
         }
 
-        if let activeImmersion = immersionItem, !validIDs.contains(activeImmersion.id) {
-            exitImmersion()
-        }
-    }
-
-    private func handleImageLoaded(id: String, image: UIImage) {
-        guard id == currentItem?.id else { return }
-        activePreviewImage = image
-
-        if let cached = dominantColorCache[id] ?? flightPackService.cachedDominantColors(for: id) {
-            dominantColorCache[id] = cached
-            ambientColors = cached
-            return
-        }
-
-        Task {
-            let colors = await DominantColorExtractor.extractColors(from: image)
-            await MainActor.run {
-                guard !colors.isEmpty else { return }
-                dominantColorCache[id] = colors
-                if currentItem?.id == id {
-                    ambientColors = colors
-                }
-            }
+        if let activeZoom = zoomItem, !validIDs.contains(activeZoom.id) {
+            exitZoomOverlay()
         }
     }
 
@@ -1464,52 +1173,15 @@ struct PhotosDeckView: View {
         }
     }
 
-    private func updateCachingWindow() {
-        guard !flightPackService.isFlightModeActive else {
-            stopAllCaching()
-            return
-        }
-
-        let screenSize = UIScreen.main.bounds.size
-        let scale = UIScreen.main.scale
-        let targetSize = CGSize(
-            width: min(max(screenSize.width * scale, 640), 1600),
-            height: min(max(screenSize.height * scale * 0.78, 800), 1800)
-        )
-
-        let start = max(0, currentIndex - 1)
-        let end = min(batch.count, currentIndex + 6)
-        let rawWindowAssets = start < end ? batch[start..<end].map(\.asset) : []
-        let windowAssets: [PHAsset]
-        if settingsStore.featureFlags.dataSaverMode {
-            windowAssets = rawWindowAssets.filter { !photoService.isAssetInCloudOnly($0) }
-        } else {
-            windowAssets = rawWindowAssets
-        }
-
-        let newIDs = Set(windowAssets.map(\.localIdentifier))
-        let toStop = cachedAssets.filter { !newIDs.contains($0.localIdentifier) }
-        if !toStop.isEmpty {
-            photoService.stopCaching(assets: toStop, targetSize: cachedTargetSize)
-        }
-
-        let oldIDs = Set(cachedAssets.map(\.localIdentifier))
-        let toStart = windowAssets.filter { !oldIDs.contains($0.localIdentifier) }
-        if !toStart.isEmpty {
-            photoService.startCaching(assets: toStart, targetSize: targetSize)
-        }
-
-        cachedAssets = windowAssets
-        cachedTargetSize = targetSize
-    }
-
-    private func stopAllCaching() {
-        guard !cachedAssets.isEmpty else { return }
-        photoService.stopCaching(assets: cachedAssets, targetSize: cachedTargetSize)
-        cachedAssets.removeAll()
-    }
-
     // MARK: - Actions
+
+    private func toggleZenMode() {
+        HapticService.selection(enabled: settingsStore.hapticsEnabled)
+        withAnimation(.easeInOut(duration: 0.22)) {
+            isZenMode.toggle()
+        }
+        onImmersionChanged(isZenMode)
+    }
 
     private func handleDeleteCurrent() {
         guard let item = currentItem else { return }
@@ -1520,24 +1192,20 @@ struct PhotosDeckView: View {
         }
 
         let previousIndex = currentIndex
-
         let estimated: Int64? = item.estimatedBytes > 0 ? item.estimatedBytes : nil
         trashStore.enqueue(item: item, estimatedBytes: estimated)
         if estimated == nil {
             estimateAndStoreSize(for: item)
         }
 
-        batchDeletedIDs.insert(item.id)
         undoStack.append(UndoRecord(item: item, previousIndex: previousIndex, action: .deleted))
-
         currentIndex += 1
         showToast("已加入待删")
     }
 
     private func handleSkipNext() {
         guard let item = currentItem else { return }
-        let previousIndex = currentIndex
-        undoStack.append(UndoRecord(item: item, previousIndex: previousIndex, action: .skipped))
+        undoStack.append(UndoRecord(item: item, previousIndex: currentIndex, action: .skipped))
         currentIndex += 1
     }
 
@@ -1552,14 +1220,13 @@ struct PhotosDeckView: View {
     }
 
     private func undoLastAction() {
-        guard let record = undoStack.popLast() else { return }
-        guard let targetIndex = batch.firstIndex(where: { $0.id == record.item.id }) else {
+        guard let record = undoStack.popLast(),
+              let targetIndex = batch.firstIndex(where: { $0.id == record.item.id }) else {
             return
         }
 
         if record.action == .deleted {
             trashStore.remove(id: record.item.id)
-            batchDeletedIDs.remove(record.item.id)
             showToast("已撤销删除")
         } else {
             showToast("已回到上一张")
@@ -1588,7 +1255,6 @@ struct PhotosDeckView: View {
                 let result = try await LiveToStillService.convertToStill(item: item)
                 let savedBytes: Int64? = result.estimatedSavedBytes > 0 ? result.estimatedSavedBytes : nil
                 trashStore.enqueue(item: item, estimatedBytes: savedBytes)
-                batchDeletedIDs.insert(item.id)
                 HapticService.notification(.success, enabled: settingsStore.hapticsEnabled)
                 showToast("已生成静态副本，原实况图已入待删")
             } catch {
@@ -1607,12 +1273,11 @@ struct PhotosDeckView: View {
         batch[idx] = oldItem.withFavorite(newFavorite)
 
         if newFavorite {
-            batchFavoritedIDs.insert(item.id)
             heartBurstTrigger = UUID()
             HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
         } else {
-            batchFavoritedIDs.remove(item.id)
             HapticService.selection(enabled: settingsStore.hapticsEnabled)
+            showToast("已取消收藏")
         }
 
         let asset = oldItem.asset
@@ -1627,11 +1292,6 @@ struct PhotosDeckView: View {
                 guard batchID == requestBatchID else { return }
                 if let currentIdx = batch.firstIndex(where: { $0.id == item.id }) {
                     batch[currentIdx] = batch[currentIdx].withFavorite(oldItem.isFavorite)
-                }
-                if oldItem.isFavorite {
-                    batchFavoritedIDs.insert(item.id)
-                } else {
-                    batchFavoritedIDs.remove(item.id)
                 }
                 HapticService.notification(.error, enabled: settingsStore.hapticsEnabled)
                 showToast("收藏状态更新失败")
@@ -1680,71 +1340,73 @@ struct PhotosDeckView: View {
         }
     }
 
-    private func enterImmersion(for item: MediaItem) {
+    private func enterZoomOverlay(for item: MediaItem) {
         liveStopSignal = UUID()
-        immersionItem = item
-        immersionImage = activePreviewImage
-        immersionDismissOffset = 0
-        immersionLoadFailed = false
-        immersionAllowOneTimeNetwork = false
-        immersionRetryToken = 0
+        zoomItem = item
+        zoomImage = imageCache.image(for: item.id)
+        zoomDismissOffset = 0
+        zoomLoadFailed = false
+        zoomAllowOneTimeNetwork = false
+        zoomRetryToken = 0
         if settingsStore.featureFlags.landscapeViewerEnabled {
             OrientationManager.shared.setLandscapeAllowed(true)
         }
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.88)) {
-            isImmersionActive = true
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isZoomOverlayActive = true
         }
         onImmersionChanged(true)
     }
 
-    private func exitImmersion() {
+    private func exitZoomOverlay() {
         OrientationManager.shared.setLandscapeAllowed(false)
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-            isImmersionActive = false
-            immersionDismissOffset = 0
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isZoomOverlayActive = false
+            zoomDismissOffset = 0
         }
-        onImmersionChanged(false)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-            if !isImmersionActive {
-                immersionItem = nil
-                immersionImage = nil
-                immersionLoadFailed = false
-                immersionAllowOneTimeNetwork = false
+        onImmersionChanged(isZenMode)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            if !isZoomOverlayActive {
+                zoomItem = nil
+                zoomImage = nil
+                zoomLoadFailed = false
+                zoomAllowOneTimeNetwork = false
             }
         }
     }
 
-    private func loadHighResolutionImmersionImage(for item: MediaItem) async {
+    private func loadHighResolutionZoomImage(for item: MediaItem) async {
         if flightPackService.isFlightModeActive || flightPackService.containsEntry(id: item.id),
            let localImage = await flightPackService.loadLocalImage(for: item.id) {
-            guard !Task.isCancelled, immersionItem?.id == item.id else { return }
-            immersionImage = localImage
-            immersionLoadFailed = false
+            guard !Task.isCancelled, zoomItem?.id == item.id else { return }
+            zoomImage = localImage
+            zoomLoadFailed = false
             return
         }
 
-        let screen = UIScreen.main.bounds.size
-        let scale = UIScreen.main.scale
+        let safeScale = (displayScale.isFinite && displayScale > 0) ? displayScale : 3.0
+        let safeW = (lastStageSize.width.isFinite && lastStageSize.width > 0) ? lastStageSize.width : 390
+        let safeH = (lastStageSize.height.isFinite && lastStageSize.height > 0) ? lastStageSize.height : 844
         let target = CGSize(
-            width: min(max(screen.width * scale * 2.0, 1600), 2800),
-            height: min(max(screen.height * scale * 2.0, 1600), 2800)
+            width: min(max(safeW * safeScale * 2.0, 1600), 2800),
+            height: min(max(safeH * safeScale * 2.0, 1600), 2800)
         )
-        let allowNetwork = !flightPackService.isFlightModeActive && (!settingsStore.featureFlags.dataSaverMode || immersionAllowOneTimeNetwork)
+        let allowNetwork = !flightPackService.isFlightModeActive && (!settingsStore.featureFlags.dataSaverMode || zoomAllowOneTimeNetwork)
         let highRes = await photoService.requestImage(
             for: item.asset,
             targetSize: target,
             contentMode: .aspectFit,
             allowNetwork: allowNetwork
         )
-        guard !Task.isCancelled, immersionItem?.id == item.id else { return }
+        guard !Task.isCancelled, zoomItem?.id == item.id else { return }
         if let highRes {
             if allowNetwork {
                 photoService.markAssetLocallyAvailable(item.id)
             }
-            immersionImage = highRes
-            immersionLoadFailed = false
-        } else if immersionImage == nil && activePreviewImage == nil {
-            immersionLoadFailed = true
+            zoomImage = highRes
+            zoomLoadFailed = false
+        } else if zoomImage == nil && imageCache.image(for: item.id) == nil {
+            zoomLoadFailed = true
         }
     }
 
@@ -1769,14 +1431,14 @@ struct PhotosDeckView: View {
 
     private func showToast(_ message: String) {
         toastTask?.cancel()
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
             toastMessage = message
         }
         toastTask = Task {
-            try? await Task.sleep(nanoseconds: 1_550_000_000)
+            try? await Task.sleep(nanoseconds: 1_450_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeOut(duration: 0.22)) {
+                withAnimation(.easeOut(duration: 0.20)) {
                     toastMessage = nil
                 }
             }

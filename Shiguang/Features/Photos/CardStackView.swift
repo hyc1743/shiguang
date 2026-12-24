@@ -11,69 +11,54 @@ struct CardUndoEvent: Equatable {
     let direction: CardUndoDirection
 }
 
+/// High-frequency 120Hz 3-slot full-screen photo pager (`prev`, `curr`, `next`).
+/// All 3 slots remain mounted with pre-decoded UIImages from `PhotoDeckImageCache`
+/// so horizontal swipes track 1:1 and vertical delete reveals the next photo instantly.
 struct CardStackView: View {
+    @ObservedObject var imageCache: PhotoDeckImageCache
+
     let items: [MediaItem]
     let currentIndex: Int
     let batchID: UUID
-    let canUndo: Bool
-    let queuedDeleteIDs: Set<String>
-    let bookmarkedIDs: Set<String>
-    let showBookmarkAction: Bool
+    let stageSize: CGSize
+    let displayScale: CGFloat
     let isLivePlaybackAllowed: Bool
     let liveStopSignal: UUID?
-    let showICloudBadge: Bool
-    let showFileSizeBadge: Bool
-    let dataSaverMode: Bool
-    let showQuickAlbumArchive: Bool
-    let showLiveToStillAction: Bool
-    let convertingLiveToStillID: String?
     let heartBurstTrigger: UUID?
     let hapticsEnabled: Bool
     let undoEvent: CardUndoEvent?
-    let onImageLoaded: (String, UIImage) -> Void
+
     let onDeleteCurrent: () -> Void
     let onSkipNext: () -> Void
     let onGoPrevious: () -> Void
     let onToggleFavorite: (MediaItem) -> Void
-    let onToggleBookmark: (MediaItem) -> Void
-    let onArchiveItem: (MediaItem) -> Void
-    let onConvertLiveToStill: (MediaItem) -> Void
-    let onTapUndo: () -> Void
     let onOpenDetail: (MediaItem) -> Void
-    let onEnterImmersion: (MediaItem) -> Void
+    let onToggleZenMode: () -> Void
+    let onEnterZoom: (MediaItem) -> Void
+    let onRetryItem: (MediaItem, Bool) -> Void
     let onLivePhotoUnavailable: (Bool) -> Void
-    var onFlightLiveUnavailable: () -> Void = {}
+    let onFlightLiveUnavailable: () -> Void
 
     @State private var dragOffset: CGSize = .zero
     @State private var lockedAxis: Axis? = nil
-    @State private var fanProgress: CGFloat = 0
-    @State private var exitingCards: [ExitingCard] = []
-    @State private var loadedImages: [String: UIImage] = [:]
     @State private var restoreOffset: CGSize = .zero
-    @State private var restoreOpacity: Double = 1.0
     @State private var lastHandledUndoID: UUID? = nil
+    @State private var transitionTask: Task<Void, Never>? = nil
+    @State private var pendingCommit: PendingTransition? = nil
+    @State private var hasTriggeredPinchZoom: Bool = false
 
-    private let deleteThreshold: CGFloat = -110
-    private let swipeLeftThreshold: CGFloat = -95
-    private let swipeRightThreshold: CGFloat = 95
-    private let detailThreshold: CGFloat = 95
+    private let deleteThreshold: CGFloat = -95
+    private let swipeLeftThreshold: CGFloat = -80
+    private let swipeRightThreshold: CGFloat = 80
+    private let detailThreshold: CGFloat = 90
 
-    private struct BackCardEntry: Identifiable {
-        let index: Int
-        let item: MediaItem
-        var id: String { item.id }
+    private enum PendingTransition {
+        case delete
+        case skipNext
+        case goPrevious
     }
 
-    private struct ExitingCard: Identifiable {
-        let id: UUID
-        let item: MediaItem
-        let image: UIImage?
-        var offset: CGSize
-        var rotation: Double
-        var scale: CGFloat
-        var opacity: Double
-    }
-
+    /// Preserved pure helper covered by `ShiguangTests/CoreLogicTests.swift`.
     nonisolated static func backCardIndices(currentIndex: Int, count: Int, maxDepth: Int = 2) -> [Int] {
         guard count > 0, maxDepth > 0 else { return [] }
         let start = max(0, currentIndex + 1)
@@ -83,492 +68,363 @@ struct CardStackView: View {
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            let stageSize = proxy.size
-            let topItem = items.indices.contains(currentIndex) ? items[currentIndex] : nil
-            let backCardEntries: [BackCardEntry] = Self.backCardIndices(
-                currentIndex: currentIndex,
-                count: items.count,
-                maxDepth: 2
-            ).map { BackCardEntry(index: $0, item: items[$0]) }
-            let canGoBack = currentIndex > 0 && items.indices.contains(currentIndex - 1)
-            let feedback = computeDragFeedback()
+        let safeWidth = max(stageSize.width, 1)
+        let safeHeight = max(stageSize.height, 1)
+        let prevItem: MediaItem? = items.indices.contains(currentIndex - 1) ? items[currentIndex - 1] : nil
+        let currItem: MediaItem? = items.indices.contains(currentIndex) ? items[currentIndex] : nil
+        let nextItem: MediaItem? = items.indices.contains(currentIndex + 1) ? items[currentIndex + 1] : nil
+        let canGoBack = prevItem != nil
+        let isVerticalDeleteDrag = lockedAxis == .vertical && dragOffset.height < 0
+        let deleteProgress = isVerticalDeleteDrag ? min(1, max(0, abs(dragOffset.height) / abs(deleteThreshold))) : 0
+        let detailProgress = (lockedAxis == .vertical && dragOffset.height > 0)
+            ? min(1, max(0, dragOffset.height / detailThreshold))
+            : 0
 
-            ZStack {
-                // Previous card peeks from left when dragging right.
-                if canGoBack && dragOffset.width > 6, items.indices.contains(currentIndex - 1) {
-                    let prevItem = items[currentIndex - 1]
-                    let peekProgress = min(1, dragOffset.width / 150)
-                    PhotoCardView(
-                        item: prevItem,
-                        isTopCard: false,
-                        isNearTop: true,
-                        canGoBack: currentIndex - 1 > 0,
-                        canUndo: canUndo,
-                        isQueuedForDelete: queuedDeleteIDs.contains(prevItem.id),
-                        isBookmarked: bookmarkedIDs.contains(prevItem.id),
-                        showBookmarkAction: showBookmarkAction,
-                        isLivePlaybackAllowed: false,
-                        liveStopSignal: liveStopSignal,
-                        showICloudBadge: showICloudBadge,
-                        showFileSizeBadge: showFileSizeBadge,
-                        dataSaverMode: dataSaverMode,
-                        showQuickAlbumArchive: showQuickAlbumArchive,
-                        showLiveToStillAction: false,
-                        isConvertingLiveToStill: false,
-                        dragFeedback: .idle,
-                        heartBurstTrigger: nil,
-                        onImageLoaded: { id, image in
-                            cacheLoadedImage(id: id, image: image)
-                        },
-                        onToggleFavorite: {},
-                        onToggleBookmark: {},
-                        onTapArchiveAlbum: {},
-                        onTapConvertLiveToStill: {},
-                        onTapDelete: {},
-                        onTapUndo: {},
-                        onOpenDetail: {},
-                        onSingleTapImage: {},
-                        onDoubleTapImage: {},
-                        onLivePhotoUnavailable: { _ in }
-                    )
-                    .scaleEffect(0.92 + 0.08 * peekProgress)
-                    .offset(x: -stageSize.width * 0.42 * (1 - peekProgress))
-                    .opacity(0.45 + 0.55 * peekProgress)
-                    .allowsHitTesting(false)
-                    .zIndex(5)
-                }
+        ZStack {
+            Color.black
 
-                // Back stack cards (up to 2 behind active card), keyed by item.id to prevent stale flashes.
-                ForEach(backCardEntries) { entry in
-                    let index = entry.index
-                    let depth = index - currentIndex
-                    let item = entry.item
-                    let promoteProgress = depthPromoteProgress(for: feedback)
-                    let baseScale = depth == 1 ? 0.94 : 0.88
-                    let scale = baseScale + (depth == 1 ? 0.06 : 0.06) * promoteProgress
-                    let baseYOffset: CGFloat = depth == 1 ? 16 : 30
-                    let yOffset = baseYOffset * (1 - promoteProgress)
-                    let baseRotation: Double = depth == 1 ? -2.2 : 3.0
-                    let fanRotation = baseRotation * Double(fanProgress) + (depth == 1 ? -4.5 : 5.5) * Double(1 - fanProgress)
-                    let fanY = (1 - fanProgress) * CGFloat(depth * 26)
-                    let fanOpacity = Double(depth == 1 ? 0.92 : 0.72) * Double(fanProgress)
+            // Next photo slot: sits directly underneath during vertical delete,
+            // or slides in 1:1 from the right during horizontal swipe-left.
+            if let nextItem {
+                PhotoCardView(
+                    item: nextItem,
+                    cached: imageCache.cached(for: nextItem.id),
+                    isFailed: imageCache.isFailed(nextItem.id),
+                    isDataSaverBlocked: imageCache.isDataSaverBlocked(nextItem.id),
+                    isTopCard: false,
+                    stageSize: stageSize,
+                    displayScale: displayScale,
+                    isLivePlaybackAllowed: false,
+                    liveStopSignal: liveStopSignal,
+                    heartBurstTrigger: nil,
+                    onRetry: { overrideDataSaver in
+                        onRetryItem(nextItem, overrideDataSaver)
+                    },
+                    onLivePhotoUnavailable: { _ in },
+                    onFlightLiveUnavailable: {}
+                )
+                .id(nextItem.id)
+                .scaleEffect(isVerticalDeleteDrag ? (0.95 + 0.05 * deleteProgress) : 1.0)
+                .opacity(isVerticalDeleteDrag ? (0.78 + 0.22 * deleteProgress) : (dragOffset.width < 0 ? 1.0 : 0.0))
+                .offset(
+                    x: isVerticalDeleteDrag ? 0 : (safeWidth + min(0, dragOffset.width)),
+                    y: 0
+                )
+                .allowsHitTesting(false)
+                .zIndex(2)
+            }
 
-                    PhotoCardView(
-                        item: item,
-                        isTopCard: false,
-                        isNearTop: depth == 1,
+            // Previous photo slot: tracks finger 1:1 from the left on swipe-right.
+            if let prevItem {
+                PhotoCardView(
+                    item: prevItem,
+                    cached: imageCache.cached(for: prevItem.id),
+                    isFailed: imageCache.isFailed(prevItem.id),
+                    isDataSaverBlocked: imageCache.isDataSaverBlocked(prevItem.id),
+                    isTopCard: false,
+                    stageSize: stageSize,
+                    displayScale: displayScale,
+                    isLivePlaybackAllowed: false,
+                    liveStopSignal: liveStopSignal,
+                    heartBurstTrigger: nil,
+                    onRetry: { overrideDataSaver in
+                        onRetryItem(prevItem, overrideDataSaver)
+                    },
+                    onLivePhotoUnavailable: { _ in },
+                    onFlightLiveUnavailable: {}
+                )
+                .id(prevItem.id)
+                .opacity(dragOffset.width > 0 ? 1.0 : 0.0)
+                .offset(x: -safeWidth + max(0, dragOffset.width), y: 0)
+                .allowsHitTesting(false)
+                .zIndex(3)
+            }
+
+            // Current active photo slot.
+            if let currItem {
+                PhotoCardView(
+                    item: currItem,
+                    cached: imageCache.cached(for: currItem.id),
+                    isFailed: imageCache.isFailed(currItem.id),
+                    isDataSaverBlocked: imageCache.isDataSaverBlocked(currItem.id),
+                    isTopCard: true,
+                    stageSize: stageSize,
+                    displayScale: displayScale,
+                    isLivePlaybackAllowed: isLivePlaybackAllowed,
+                    liveStopSignal: liveStopSignal,
+                    heartBurstTrigger: heartBurstTrigger,
+                    onRetry: { overrideDataSaver in
+                        onRetryItem(currItem, overrideDataSaver)
+                    },
+                    onLivePhotoUnavailable: onLivePhotoUnavailable,
+                    onFlightLiveUnavailable: onFlightLiveUnavailable,
+                    onSingleTapImage: {
+                        onToggleZenMode()
+                    },
+                    onDoubleTapImage: {
+                        onToggleFavorite(currItem)
+                    }
+                )
+                .id(currItem.id)
+                .offset(
+                    x: dragOffset.width + restoreOffset.width,
+                    y: dragOffset.height + restoreOffset.height
+                )
+                .overlay(
+                    ZStack {
+                        if deleteProgress > 0.08 {
+                            DesignTokens.destructiveRed
+                                .opacity(0.24 * deleteProgress)
+                                .allowsHitTesting(false)
+
+                            VStack {
+                                Spacer()
+                                HStack(spacing: 6) {
+                                    Image(systemName: "trash.fill")
+                                        .font(.system(size: 14, weight: .bold))
+                                    Text(deleteProgress >= 0.9 ? "松手删除" : "上滑删除")
+                                        .font(.system(size: 14, weight: .bold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(Capsule().fill(DesignTokens.destructiveRed.opacity(0.92)))
+                                .scaleEffect(0.9 + 0.1 * deleteProgress)
+                                .opacity(deleteProgress)
+                                .padding(.bottom, 128)
+                            }
+                            .allowsHitTesting(false)
+                        } else if detailProgress > 0.12 {
+                            VStack {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "info.circle.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(detailProgress >= 0.9 ? "松手查看详情" : "下滑查看详情")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(Color.black.opacity(0.68)))
+                                .opacity(detailProgress)
+                                .padding(.top, 96)
+                                Spacer()
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                )
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            guard value > 1.08,
+                                  !hasTriggeredPinchZoom,
+                                  pendingCommit == nil,
+                                  imageCache.image(for: currItem.id) != nil else {
+                                return
+                            }
+                            hasTriggeredPinchZoom = true
+                            dragOffset = .zero
+                            lockedAxis = nil
+                            onEnterZoom(currItem)
+                        }
+                        .onEnded { _ in
+                            hasTriggeredPinchZoom = false
+                        }
+                )
+                .gesture(
+                    makeDragGesture(
+                        currItem: currItem,
                         canGoBack: canGoBack,
-                        canUndo: canUndo,
-                        isQueuedForDelete: queuedDeleteIDs.contains(item.id),
-                        isBookmarked: bookmarkedIDs.contains(item.id),
-                        showBookmarkAction: showBookmarkAction,
-                        isLivePlaybackAllowed: false,
-                        liveStopSignal: liveStopSignal,
-                        showICloudBadge: showICloudBadge,
-                        showFileSizeBadge: showFileSizeBadge,
-                        dataSaverMode: dataSaverMode,
-                        showQuickAlbumArchive: showQuickAlbumArchive,
-                        showLiveToStillAction: false,
-                        isConvertingLiveToStill: false,
-                        dragFeedback: .idle,
-                        heartBurstTrigger: nil,
-                        onImageLoaded: { id, image in
-                            cacheLoadedImage(id: id, image: image)
-                        },
-                        onToggleFavorite: {},
-                        onToggleBookmark: {},
-                        onTapArchiveAlbum: {},
-                        onTapConvertLiveToStill: {},
-                        onTapDelete: {},
-                        onTapUndo: {},
-                        onOpenDetail: {},
-                        onSingleTapImage: {},
-                        onDoubleTapImage: {},
-                        onLivePhotoUnavailable: { _ in }
+                        safeWidth: safeWidth,
+                        safeHeight: safeHeight
                     )
-                    .scaleEffect(scale * (0.9 + 0.1 * fanProgress))
-                    .rotationEffect(.degrees(fanRotation * (1 - Double(promoteProgress * 0.6))))
-                    .offset(y: yOffset + fanY)
-                    .opacity(fanOpacity)
-                    .allowsHitTesting(false)
-                    .zIndex(Double(10 - depth))
-                }
-
-                // Active top card.
-                if let topItem {
-                    let topRotation = computeTopRotation(width: stageSize.width)
-                    let topScale = computeTopScale()
-
-                    PhotoCardView(
-                        item: topItem,
-                        isTopCard: true,
-                        isNearTop: false,
-                        canGoBack: canGoBack,
-                        canUndo: canUndo,
-                        isQueuedForDelete: queuedDeleteIDs.contains(topItem.id),
-                        isBookmarked: bookmarkedIDs.contains(topItem.id),
-                        showBookmarkAction: showBookmarkAction,
-                        isLivePlaybackAllowed: isLivePlaybackAllowed,
-                        liveStopSignal: liveStopSignal,
-                        showICloudBadge: showICloudBadge,
-                        showFileSizeBadge: showFileSizeBadge,
-                        dataSaverMode: dataSaverMode,
-                        showQuickAlbumArchive: showQuickAlbumArchive,
-                        showLiveToStillAction: showLiveToStillAction,
-                        isConvertingLiveToStill: convertingLiveToStillID == topItem.id,
-                        dragFeedback: feedback,
-                        heartBurstTrigger: heartBurstTrigger,
-                        onImageLoaded: { id, image in
-                            cacheLoadedImage(id: id, image: image)
-                            onImageLoaded(id, image)
-                        },
-                        onToggleFavorite: { onToggleFavorite(topItem) },
-                        onToggleBookmark: { onToggleBookmark(topItem) },
-                        onTapArchiveAlbum: { onArchiveItem(topItem) },
-                        onTapConvertLiveToStill: { onConvertLiveToStill(topItem) },
-                        onTapDelete: {
-                            launchExitingCard(
-                                item: topItem,
-                                startOffset: .zero,
-                                targetOffset: CGSize(width: 18, height: -stageSize.height - 200),
-                                startRotation: 0,
-                                targetRotation: -6,
-                                targetScale: 0.86
-                            )
-                            onDeleteCurrent()
-                        },
-                        onTapUndo: onTapUndo,
-                        onOpenDetail: { onOpenDetail(topItem) },
-                        onSingleTapImage: {
-                            onEnterImmersion(topItem)
-                        },
-                        onDoubleTapImage: {
-                            onToggleFavorite(topItem)
-                        },
-                        onLivePhotoUnavailable: onLivePhotoUnavailable,
-                        onFlightLiveUnavailable: onFlightLiveUnavailable
-                    )
-                    .id(topItem.id)
-                    .scaleEffect(topScale * (0.86 + 0.14 * fanProgress))
-                    .rotationEffect(.degrees(topRotation))
-                    .offset(
-                        x: dragOffset.width + restoreOffset.width,
-                        y: dragOffset.height + restoreOffset.height + (1 - fanProgress) * 34
-                    )
-                    .opacity(Double(fanProgress) * restoreOpacity)
-                    .gesture(makeDragGesture(topItem: topItem, canGoBack: canGoBack, stageSize: stageSize))
-                    .zIndex(20)
-                }
-
-                // Flying exiting cards reuse cached UIImage so rapid swipes never flash spinners.
-                ForEach(exitingCards) { card in
-                    ExitingCardSnapshotView(item: card.item, image: card.image)
-                        .scaleEffect(card.scale)
-                        .rotationEffect(.degrees(card.rotation))
-                        .offset(card.offset)
-                        .opacity(card.opacity)
-                        .allowsHitTesting(false)
-                        .zIndex(30)
-                }
+                )
+                .zIndex(10)
             }
-            .frame(width: stageSize.width, height: stageSize.height)
-            .onAppear {
-                if let event = undoEvent, lastHandledUndoID != event.id {
-                    lastHandledUndoID = event.id
-                    fanProgress = 1
-                    playUndoEntrance(direction: event.direction, stageSize: stageSize)
-                } else {
-                    triggerFanOut()
-                }
-            }
-            .onChange(of: batchID) { _ in
-                dragOffset = .zero
-                lockedAxis = nil
-                exitingCards.removeAll()
-                loadedImages.removeAll()
-                lastHandledUndoID = nil
-                triggerFanOut()
-            }
-            .onChange(of: currentIndex) { _ in
-                pruneLoadedImages()
-            }
-            .onChange(of: undoEvent) { event in
-                guard let event, lastHandledUndoID != event.id else { return }
+        }
+        .frame(width: safeWidth, height: safeHeight)
+        .clipped()
+        .onAppear {
+            if let event = undoEvent, lastHandledUndoID != event.id {
                 lastHandledUndoID = event.id
-                playUndoEntrance(direction: event.direction, stageSize: stageSize)
+                playUndoEntrance(direction: event.direction, safeWidth: safeWidth, safeHeight: safeHeight)
             }
+        }
+        .onChange(of: batchID) { _ in
+            cancelPendingTransition()
+            dragOffset = .zero
+            restoreOffset = .zero
+            lockedAxis = nil
+            hasTriggeredPinchZoom = false
+            lastHandledUndoID = nil
+        }
+        .onChange(of: currentIndex) { _ in
+            hasTriggeredPinchZoom = false
+        }
+        .onChange(of: undoEvent) { event in
+            guard let event, lastHandledUndoID != event.id else { return }
+            cancelPendingTransition()
+            lastHandledUndoID = event.id
+            playUndoEntrance(direction: event.direction, safeWidth: safeWidth, safeHeight: safeHeight)
+        }
+        .onDisappear {
+            cancelPendingTransition()
         }
     }
 
-    private func makeDragGesture(topItem: MediaItem, canGoBack: Bool, stageSize: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .local)
+    private func makeDragGesture(
+        currItem: MediaItem,
+        canGoBack: Bool,
+        safeWidth: CGFloat,
+        safeHeight: CGFloat
+    ) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .local)
             .onChanged { value in
+                guard !hasTriggeredPinchZoom else {
+                    dragOffset = .zero
+                    lockedAxis = nil
+                    return
+                }
+                if pendingCommit != nil {
+                    flushPendingTransition()
+                }
+
                 let dx = value.translation.width
                 let dy = value.translation.height
 
-                if lockedAxis == nil && (abs(dx) > 10 || abs(dy) > 10) {
+                if lockedAxis == nil && (abs(dx) > 8 || abs(dy) > 8) {
                     lockedAxis = abs(dy) >= abs(dx) ? .vertical : .horizontal
                 }
 
                 switch lockedAxis {
                 case .vertical:
-                    let dampenedY: CGFloat = dy > 0 ? dy * 0.72 : dy
-                    dragOffset = CGSize(width: dx * 0.14, height: dampenedY)
+                    let dampenedY: CGFloat = dy > 0 ? dy * 0.55 : dy
+                    dragOffset = CGSize(width: 0, height: dampenedY)
                 case .horizontal:
-                    let dampenedX: CGFloat = (dx > 0 && !canGoBack) ? dx * 0.25 : dx
-                    dragOffset = CGSize(width: dampenedX, height: dy * 0.1)
+                    let dampenedX: CGFloat = (dx > 0 && !canGoBack) ? dx * 0.22 : dx
+                    dragOffset = CGSize(width: dampenedX, height: 0)
                 case .none:
                     dragOffset = value.translation
                 }
             }
             .onEnded { value in
+                if hasTriggeredPinchZoom {
+                    lockedAxis = nil
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.9)) {
+                        dragOffset = .zero
+                    }
+                    return
+                }
                 let dx = value.translation.width
                 let dy = value.translation.height
                 let predictedX = value.predictedEndTranslation.width
                 let predictedY = value.predictedEndTranslation.height
                 let axis = lockedAxis
 
-                lockedAxis = nil
-
                 if axis == .vertical {
-                    if dy < deleteThreshold || predictedY < -250 {
+                    if dy < deleteThreshold || predictedY < -240 {
                         HapticService.impact(.medium, enabled: hapticsEnabled)
-                        let currentDrag = dragOffset
-                        dragOffset = .zero
-                        launchExitingCard(
-                            item: topItem,
-                            startOffset: currentDrag,
-                            targetOffset: CGSize(width: currentDrag.width * 1.3, height: -stageSize.height - 200),
-                            startRotation: computeTopRotation(width: stageSize.width),
-                            targetRotation: Double(currentDrag.width * 0.04) - 4,
-                            targetScale: 0.86
+                        scheduleCommit(
+                            .delete,
+                            targetOffset: CGSize(width: 0, height: -safeHeight - 80)
                         )
-                        onDeleteCurrent()
                         return
                     }
 
                     if dy > detailThreshold || predictedY > 240 {
+                        lockedAxis = nil
                         HapticService.impact(.light, enabled: hapticsEnabled)
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.8)) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                             dragOffset = .zero
                         }
-                        onOpenDetail(topItem)
+                        onOpenDetail(currItem)
                         return
                     }
                 } else if axis == .horizontal {
-                    if dx < swipeLeftThreshold || predictedX < -230 {
+                    if dx < swipeLeftThreshold || predictedX < -220 {
                         HapticService.impact(.light, enabled: hapticsEnabled)
-                        let currentDrag = dragOffset
-                        dragOffset = .zero
-                        launchExitingCard(
-                            item: topItem,
-                            startOffset: currentDrag,
-                            targetOffset: CGSize(width: -stageSize.width - 180, height: currentDrag.height - 24),
-                            startRotation: computeTopRotation(width: stageSize.width),
-                            targetRotation: -14,
-                            targetScale: 0.92
+                        scheduleCommit(
+                            .skipNext,
+                            targetOffset: CGSize(width: -safeWidth, height: 0)
                         )
-                        onSkipNext()
                         return
                     }
 
-                    if canGoBack && (dx > swipeRightThreshold || predictedX > 230) {
+                    if canGoBack && (dx > swipeRightThreshold || predictedX > 220) {
                         HapticService.impact(.light, enabled: hapticsEnabled)
-                        dragOffset = .zero
-                        restoreOffset = CGSize(width: -stageSize.width * 0.25, height: 0)
-                        restoreOpacity = 0.82
-                        onGoPrevious()
-                        withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
-                            restoreOffset = .zero
-                            restoreOpacity = 1.0
-                        }
+                        scheduleCommit(
+                            .goPrevious,
+                            targetOffset: CGSize(width: safeWidth, height: 0)
+                        )
                         return
                     }
                 }
 
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.76)) {
+                lockedAxis = nil
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
                     dragOffset = .zero
                 }
             }
     }
 
-    private func computeDragFeedback() -> CardDragFeedback {
-        switch lockedAxis {
-        case .vertical:
-            if dragOffset.height < -14 {
-                return CardDragFeedback(direction: .up, progress: min(1, abs(dragOffset.height) / abs(deleteThreshold)))
-            } else if dragOffset.height > 14 {
-                return CardDragFeedback(direction: .down, progress: min(1, dragOffset.height / detailThreshold))
-            }
-        case .horizontal:
-            if dragOffset.width < -14 {
-                return CardDragFeedback(direction: .left, progress: min(1, abs(dragOffset.width) / abs(swipeLeftThreshold)))
-            } else if dragOffset.width > 14 {
-                return CardDragFeedback(direction: .right, progress: min(1, dragOffset.width / swipeRightThreshold))
-            }
-        case .none:
-            break
-        }
-        return .idle
-    }
+    private func scheduleCommit(_ transition: PendingTransition, targetOffset: CGSize) {
+        transitionTask?.cancel()
+        pendingCommit = transition
+        let expectedBatchID = batchID
 
-    private func depthPromoteProgress(for feedback: CardDragFeedback) -> CGFloat {
-        switch feedback.direction {
-        case .up, .left:
-            return feedback.progress
-        default:
-            return 0
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.90)) {
+            dragOffset = targetOffset
+        }
+
+        transitionTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 210_000_000)
+            guard !Task.isCancelled, batchID == expectedBatchID else { return }
+            flushPendingTransition()
         }
     }
 
-    private func computeTopRotation(width: CGFloat) -> Double {
-        let safeWidth = max(width, 320)
-        return Double(dragOffset.width / safeWidth) * 14.0
-    }
+    private func flushPendingTransition() {
+        transitionTask?.cancel()
+        transitionTask = nil
+        guard let transition = pendingCommit else { return }
+        pendingCommit = nil
 
-    private func computeTopScale() -> CGFloat {
-        if dragOffset.height < 0 {
-            let p = min(1, abs(dragOffset.height) / 360)
-            return 1.0 - 0.08 * p
-        }
-        return 1.0
-    }
-
-    private func triggerFanOut() {
-        fanProgress = 0
-        withAnimation(.spring(response: 0.56, dampingFraction: 0.76)) {
-            fanProgress = 1
-        }
-    }
-
-    private func launchExitingCard(
-        item: MediaItem,
-        startOffset: CGSize,
-        targetOffset: CGSize,
-        startRotation: Double,
-        targetRotation: Double,
-        targetScale: CGFloat
-    ) {
-        let exitID = UUID()
-        let entry = ExitingCard(
-            id: exitID,
-            item: item,
-            image: loadedImages[item.id],
-            offset: startOffset,
-            rotation: startRotation,
-            scale: 1.0,
-            opacity: 1.0
-        )
-        exitingCards.append(entry)
-
-        DispatchQueue.main.async {
-            withAnimation(.easeIn(duration: 0.24)) {
-                if let idx = exitingCards.firstIndex(where: { $0.id == exitID }) {
-                    exitingCards[idx].offset = targetOffset
-                    exitingCards[idx].rotation = targetRotation
-                    exitingCards[idx].scale = targetScale
-                    exitingCards[idx].opacity = 0.0
-                }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            dragOffset = .zero
+            lockedAxis = nil
+            switch transition {
+            case .delete:
+                onDeleteCurrent()
+            case .skipNext:
+                onSkipNext()
+            case .goPrevious:
+                onGoPrevious()
             }
         }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
-            exitingCards.removeAll { $0.id == exitID }
-            pruneLoadedImages()
-        }
     }
 
-    private func cacheLoadedImage(id: String, image: UIImage) {
-        loadedImages[id] = image
-        pruneLoadedImages()
+    private func cancelPendingTransition() {
+        transitionTask?.cancel()
+        transitionTask = nil
+        pendingCommit = nil
     }
 
-    private func pruneLoadedImages() {
-        var keepIDs = Set(exitingCards.map(\.item.id))
-        let start = max(0, currentIndex - 1)
-        let end = min(items.count, currentIndex + 4)
-        if start < end {
-            for item in items[start..<end] {
-                keepIDs.insert(item.id)
+    private func playUndoEntrance(direction: CardUndoDirection, safeWidth: CGFloat, safeHeight: CGFloat) {
+        var reset = Transaction(animation: nil)
+        reset.disablesAnimations = true
+        withTransaction(reset) {
+            switch direction {
+            case .fromTop:
+                restoreOffset = CGSize(width: 0, height: -safeHeight * 0.45)
+            case .fromLeft:
+                restoreOffset = CGSize(width: -safeWidth * 0.65, height: 0)
             }
         }
-        loadedImages = loadedImages.filter { keepIDs.contains($0.key) }
-    }
-
-    private func playUndoEntrance(direction: CardUndoDirection, stageSize: CGSize) {
-        switch direction {
-        case .fromTop:
-            restoreOffset = CGSize(width: 0, height: -stageSize.height * 0.55)
-        case .fromLeft:
-            restoreOffset = CGSize(width: -stageSize.width * 0.72, height: 0)
-        }
-        restoreOpacity = 0.65
-
-        withAnimation(.spring(response: 0.38, dampingFraction: 0.80)) {
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
             restoreOffset = .zero
-            restoreOpacity = 1.0
-        }
-    }
-}
-
-private struct ExitingCardSnapshotView: View {
-    let item: MediaItem
-    let image: UIImage?
-
-    private let cardCornerRadius: CGFloat = 28
-
-    private var prefersContainedDisplay: Bool {
-        let ratio: CGFloat
-        if let image, image.size.height > 0, image.size.width > 0 {
-            ratio = image.size.width / image.size.height
-        } else {
-            ratio = item.aspectRatio
-        }
-        return item.category == .screenshots || ratio > 1.18 || ratio < 0.48
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-
-            ZStack {
-                RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
-                    .fill(DesignTokens.surface)
-
-                if let image {
-                    if prefersContainedDisplay {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: size.width, height: size.height)
-                            .blur(radius: 26)
-                            .opacity(0.45)
-                            .scaleEffect(1.12)
-                            .clipped()
-
-                        Color.black.opacity(0.24)
-
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: size.width, height: size.height)
-                    } else {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: size.width, height: size.height)
-                            .clipped()
-                    }
-                }
-            }
-            .frame(width: size.width, height: size.height)
-            .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
-                    .stroke(DesignTokens.glassBorder.opacity(0.9), lineWidth: 0.9)
-            )
-            .shadow(color: Color.black.opacity(0.48), radius: 26, x: 0, y: 16)
         }
     }
 }
