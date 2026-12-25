@@ -27,7 +27,7 @@ struct SettingsSheet: View {
     ]
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.5.0"
     }
 
     var body: some View {
@@ -466,6 +466,44 @@ struct SettingsSheet: View {
                 gestureRow(icon: "livephoto", color: Color(hex: 0xFFD166), title: "长按实况", detail: "按住即可播放实况照片动态效果")
                 divider
                 gestureRow(icon: "hand.tap", color: .white.opacity(0.85), title: "单击沉浸", detail: "进入纯净全屏预览，支持双指缩放")
+                divider
+                Button {
+                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        settingsStore.resetOnboarding()
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(DesignTokens.accentIndigo.opacity(0.2))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(DesignTokens.accentIndigo)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("重新查看新手引导")
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundColor(DesignTokens.textPrimary)
+                            Text("再次观看手势动画指导")
+                                .font(.system(size: 12))
+                                .foregroundColor(DesignTokens.textSecondary)
+                        }
+
+                        Spacer(minLength: 0)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(DesignTokens.textTertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
     }

@@ -8,12 +8,16 @@
 
 前往 GitHub [Releases](../../releases) 下载全功能未签名安装包：
 
-- **`Shiguang-v2.4.0.ipa`**（全功能版，含「那年今日」桌面小组件 Extension，使用 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore 等工具自签安装）。
+- **`Shiguang-v2.5.0.ipa`**（全功能版，含「那年今日」桌面小组件 Extension，使用 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore 等工具自签安装）。
 - 系统要求：**iOS 16.0 及以上**（`arm64`）。
 
 ## 核心功能（全部模块可自由开关）
 
-### 最新增强（v2.4.0 系统相册同款 UIKit 120Hz 切图 & 实况标记）
+### 最新增强（v2.5.0 最后一张顺滑过渡 & 可重置新手引导）
+- **原生尾页完成卡**：将「本组完成」页直接作为 `UICollectionView` 第 `N` 个真实分页槽位（同款 `16pt` 黑边与惯性手感），告别橡皮筋阻力；上滑删除最后一张平滑露出完成页，右滑即可返回上一张。
+- **交互式动画新手引导**：首次进入自动呈现 4 步动画手势指导（支持跳过、左右翻页及 Reduce Motion），可在「设置 → 手势指南」或照片页左上角菜单随时重置重看。
+
+### 此前增强（v2.4.0 系统相册同款 UIKit 120Hz 切图 & 实况标记）
 - **原生 UIKit `UICollectionView` 横向分页引擎**：左右翻页直接走 `UIScrollView` Render Server 合成层，带 **`16pt` 纯黑页间距**、物理减速惯性与随时接住/反向拉回手感，零 SwiftUI 帧级 diff。
 - **内嵌原生 `UIScrollView` 双指缩放**：当前页内直接 1×–5× 缩放（横屏自动解锁），无需跳转弹层。
 - **极简 `◎ 实况` 标记**：仅在 Live Photo 时于顶部安全区显示，播放中切换为「播放中」，纯享模式同步隐藏，轻点或长按即可播放。

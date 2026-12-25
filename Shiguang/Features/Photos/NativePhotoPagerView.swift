@@ -11,6 +11,9 @@ struct NativePhotoPagerView: UIViewControllerRepresentable {
     let items: [MediaItem]
     let currentIndex: Int
     let batchID: UUID
+    let categoryDisplayName: String
+    let pendingTrashCount: Int
+    let isContinuousAutoAdvancing: Bool
     let displayScale: CGFloat
     let dataSaverMode: Bool
     let hapticsEnabled: Bool
@@ -23,7 +26,8 @@ struct NativePhotoPagerView: UIViewControllerRepresentable {
     let onIndexChanged: (Int) -> Void
     let onStageSizeChanged: (CGSize) -> Void
     let onDeleteCurrent: () -> Void
-    let onReachedEndOfBatch: () -> Void
+    let onOpenTrashSummary: () -> Void
+    let onDrawNextBatch: () -> Void
     let onToggleFavorite: (MediaItem) -> Void
     let onOpenDetail: (MediaItem) -> Void
     let onToggleZenMode: () -> Void
@@ -50,7 +54,8 @@ struct NativePhotoPagerView: UIViewControllerRepresentable {
         controller.onIndexChanged = onIndexChanged
         controller.onStageSizeChanged = onStageSizeChanged
         controller.onDeleteCurrent = onDeleteCurrent
-        controller.onReachedEndOfBatch = onReachedEndOfBatch
+        controller.onOpenTrashSummary = onOpenTrashSummary
+        controller.onDrawNextBatch = onDrawNextBatch
         controller.onToggleFavorite = onToggleFavorite
         controller.onOpenDetail = onOpenDetail
         controller.onToggleZenMode = onToggleZenMode
@@ -63,6 +68,9 @@ struct NativePhotoPagerView: UIViewControllerRepresentable {
             items: items,
             currentIndex: currentIndex,
             batchID: batchID,
+            categoryDisplayName: categoryDisplayName,
+            pendingTrashCount: pendingTrashCount,
+            isContinuousAutoAdvancing: isContinuousAutoAdvancing,
             displayScale: displayScale,
             dataSaverMode: dataSaverMode,
             hapticsEnabled: hapticsEnabled,
@@ -90,11 +98,15 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
     private let underlayContainer = UIView()
     private let underlayBackdropImageView = UIImageView()
     private let underlayImageView = UIImageView()
+    private let underlayCompletionCard = CompletionCardContentView()
 
     private var items: [MediaItem] = []
     private var itemIDs: [String] = []
     private var currentIndex: Int = 0
     private var batchID: UUID = UUID()
+    private var categoryDisplayName: String = "照片"
+    private var pendingTrashCount: Int = 0
+    private var isContinuousAutoAdvancing: Bool = false
     private var hasPerformedInitialSync: Bool = false
     private var displayScale: CGFloat = 3.0
     private var dataSaverMode: Bool = false
@@ -113,7 +125,8 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
     var onIndexChanged: ((Int) -> Void)?
     var onStageSizeChanged: ((CGSize) -> Void)?
     var onDeleteCurrent: (() -> Void)?
-    var onReachedEndOfBatch: (() -> Void)?
+    var onOpenTrashSummary: (() -> Void)?
+    var onDrawNextBatch: (() -> Void)?
     var onToggleFavorite: ((MediaItem) -> Void)?
     var onOpenDetail: ((MediaItem) -> Void)?
     var onToggleZenMode: (() -> Void)?
@@ -166,6 +179,10 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         underlayImageView.clipsToBounds = true
         underlayContainer.addSubview(underlayImageView)
 
+        underlayCompletionCard.isHidden = true
+        underlayCompletionCard.isUserInteractionEnabled = false
+        underlayContainer.addSubview(underlayCompletionCard)
+
         collectionView.backgroundColor = .clear
         collectionView.isPagingEnabled = true
         collectionView.showsHorizontalScrollIndicator = false
@@ -177,6 +194,7 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.register(PhotoPagerCell.self, forCellWithReuseIdentifier: PhotoPagerCell.reuseID)
+        collectionView.register(CompletionPagerCell.self, forCellWithReuseIdentifier: CompletionPagerCell.reuseID)
         view.addSubview(collectionView)
 
         bindCacheCallbacks()
@@ -219,6 +237,7 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         underlayContainer.frame = CGRect(origin: .zero, size: size)
         underlayBackdropImageView.frame = underlayContainer.bounds
         underlayImageView.frame = underlayContainer.bounds
+        underlayCompletionCard.frame = underlayContainer.bounds
 
         collectionView.frame = CGRect(x: 0, y: 0, width: stride, height: size.height)
         flowLayout.itemSize = CGSize(width: stride, height: size.height)
@@ -226,7 +245,7 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         collectionView.layoutIfNeeded()
 
         if !items.isEmpty {
-            let clamped = max(0, min(currentIndex, items.count - 1))
+            let clamped = max(0, min(currentIndex, items.count))
             let targetOffset = CGPoint(x: CGFloat(clamped) * stride, y: 0)
             collectionView.setContentOffset(targetOffset, animated: false)
         }
@@ -238,13 +257,18 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         }
 
         onStageSizeChanged?(size)
-        updateCacheWindow(around: currentIndex)
+        if !items.isEmpty {
+            updateCacheWindow(around: min(currentIndex, items.count - 1))
+        }
     }
 
     func syncState(
         items newItems: [MediaItem],
         currentIndex newIndex: Int,
         batchID newBatchID: UUID,
+        categoryDisplayName newCategoryName: String,
+        pendingTrashCount newTrashCount: Int,
+        isContinuousAutoAdvancing newAutoAdvancing: Bool,
         displayScale newScale: CGFloat,
         dataSaverMode newDataSaver: Bool,
         hapticsEnabled newHaptics: Bool,
@@ -254,6 +278,15 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         zoomRequestSignal: UUID?,
         undoEvent: CardUndoEvent?
     ) {
+        let completionPropsChanged =
+            self.categoryDisplayName != newCategoryName ||
+            self.pendingTrashCount != newTrashCount ||
+            self.isContinuousAutoAdvancing != newAutoAdvancing ||
+            self.items.count != newItems.count
+
+        self.categoryDisplayName = newCategoryName
+        self.pendingTrashCount = newTrashCount
+        self.isContinuousAutoAdvancing = newAutoAdvancing
         self.displayScale = newScale
         self.dataSaverMode = newDataSaver
         self.hapticsEnabled = newHaptics
@@ -262,7 +295,7 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         let newIDs = newItems.map(\.id)
         let batchChanged = !hasPerformedInitialSync || newBatchID != self.batchID
         let itemsChanged = newIDs != self.itemIDs
-        let clampedNewIndex = newItems.isEmpty ? 0 : max(0, min(newIndex, newItems.count - 1))
+        let clampedNewIndex = newItems.isEmpty ? 0 : max(0, min(newIndex, newItems.count))
 
         if batchChanged {
             hasPerformedInitialSync = true
@@ -282,7 +315,9 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
                 collectionView.reloadData()
                 collectionView.layoutIfNeeded()
                 scrollToIndexImmediately(clampedNewIndex)
-                updateCacheWindow(around: clampedNewIndex)
+                if !newItems.isEmpty {
+                    updateCacheWindow(around: min(clampedNewIndex, newItems.count - 1))
+                }
             }
         } else if itemsChanged {
             self.items = newItems
@@ -299,10 +334,16 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
                 isVerticalCommitActive = false
                 isPerformingInternalTransition = false
                 collectionView.isScrollEnabled = true
-                updateCacheWindow(around: clampedNewIndex)
+                if !newItems.isEmpty {
+                    updateCacheWindow(around: min(clampedNewIndex, newItems.count - 1))
+                }
             }
         } else {
             self.items = newItems
+
+            if completionPropsChanged && isViewLoaded {
+                updateVisibleCompletionCells()
+            }
 
             if let event = undoEvent, event.id != lastHandledUndoID {
                 lastHandledUndoID = event.id
@@ -316,7 +357,9 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
                 if isViewLoaded {
                     scrollToIndexImmediately(clampedNewIndex)
                     collectionView.layoutIfNeeded()
-                    updateCacheWindow(around: clampedNewIndex)
+                    if !newItems.isEmpty {
+                        updateCacheWindow(around: min(clampedNewIndex, newItems.count - 1))
+                    }
                     playUndoEntrance(direction: event.direction, at: clampedNewIndex)
                 }
             } else if newIndex != self.currentIndex,
@@ -329,7 +372,9 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
                 resetZoomStateIfNeeded()
                 stopAllVisibleLivePlayback()
                 scrollToIndexImmediately(clampedNewIndex)
-                updateCacheWindow(around: clampedNewIndex)
+                if !newItems.isEmpty {
+                    updateCacheWindow(around: min(clampedNewIndex, newItems.count - 1))
+                }
             }
         }
 
@@ -419,14 +464,44 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         return items[nextIndex]
     }
 
-    private func prepareUnderlayForVerticalDelete() {
-        guard let nextItem = nextItemForUnderlay() else {
-            underlayContainer.isHidden = true
-            underlayImageView.image = nil
-            underlayBackdropImageView.image = nil
-            return
+    private func updateVisibleCompletionCells() {
+        for cell in collectionView.visibleCells {
+            if let completionCell = cell as? CompletionPagerCell {
+                completionCell.configure(
+                    categoryDisplayName: categoryDisplayName,
+                    totalCount: items.count,
+                    pendingTrashCount: pendingTrashCount,
+                    isContinuousAutoAdvancing: isContinuousAutoAdvancing,
+                    hapticsEnabled: hapticsEnabled,
+                    onOpenTrashSummary: { [weak self] in
+                        self?.onOpenTrashSummary?()
+                    },
+                    onDrawNextBatch: { [weak self] in
+                        self?.onDrawNextBatch?()
+                    }
+                )
+            }
         }
-        configureUnderlay(item: nextItem, cached: imageCache.cached(for: nextItem.id))
+    }
+
+    private func prepareUnderlayForVerticalDelete() {
+        if let nextItem = nextItemForUnderlay() {
+            underlayCompletionCard.isHidden = true
+            configureUnderlay(item: nextItem, cached: imageCache.cached(for: nextItem.id))
+        } else {
+            underlayBackdropImageView.isHidden = true
+            underlayBackdropImageView.image = nil
+            underlayImageView.image = nil
+            underlayCompletionCard.configure(
+                categoryDisplayName: categoryDisplayName,
+                totalCount: items.count,
+                pendingTrashCount: pendingTrashCount,
+                isContinuousAutoAdvancing: isContinuousAutoAdvancing
+            )
+            underlayCompletionCard.frame = underlayContainer.bounds
+            underlayCompletionCard.layoutIfNeeded()
+            underlayCompletionCard.isHidden = false
+        }
         underlayContainer.transform = CGAffineTransform(scaleX: 0.95, y: 0.95)
         underlayContainer.alpha = 0.78
         underlayContainer.isHidden = false
@@ -457,7 +532,7 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
             hideUnderlay()
             return
         }
-        if underlayContainer.isHidden && nextItemForUnderlay() != nil {
+        if underlayContainer.isHidden {
             prepareUnderlayForVerticalDelete()
         }
         let scale = 0.95 + 0.05 * p
@@ -471,6 +546,7 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         underlayContainer.alpha = 1.0
         underlayImageView.image = nil
         underlayBackdropImageView.image = nil
+        underlayCompletionCard.isHidden = true
     }
 
     private func playUndoEntrance(direction: CardUndoDirection, at index: Int) {
@@ -489,10 +565,33 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
     // MARK: - UICollectionViewDataSource
 
     func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
-        items.count
+        items.isEmpty ? 0 : items.count + 1
     }
 
     func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+        if indexPath.item == items.count {
+            guard let cell = collectionView.dequeueReusableCell(
+                withReuseIdentifier: CompletionPagerCell.reuseID,
+                for: indexPath
+            ) as? CompletionPagerCell else {
+                return UICollectionViewCell()
+            }
+            cell.configure(
+                categoryDisplayName: categoryDisplayName,
+                totalCount: items.count,
+                pendingTrashCount: pendingTrashCount,
+                isContinuousAutoAdvancing: isContinuousAutoAdvancing,
+                hapticsEnabled: hapticsEnabled,
+                onOpenTrashSummary: { [weak self] in
+                    self?.onOpenTrashSummary?()
+                },
+                onDrawNextBatch: { [weak self] in
+                    self?.onDrawNextBatch?()
+                }
+            )
+            return cell
+        }
+
         guard let cell = collectionView.dequeueReusableCell(
             withReuseIdentifier: PhotoPagerCell.reuseID,
             for: indexPath
@@ -621,17 +720,7 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         }
 
         let deletedIndex = currentIndex
-        let isLastItem = currentIndex >= items.count - 1
-        if isLastItem {
-            hideUnderlay()
-            isVerticalCommitActive = false
-            isPerformingInternalTransition = false
-            collectionView.isScrollEnabled = true
-            onDeleteCurrent?()
-            return
-        }
-
-        let nextIndex = currentIndex + 1
+        let nextIndex = min(currentIndex + 1, items.count)
         currentIndex = nextIndex
         scrollToIndexImmediately(nextIndex)
         collectionView.layoutIfNeeded()
@@ -646,7 +735,9 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         isPerformingInternalTransition = false
         collectionView.isScrollEnabled = true
         onDeleteCurrent?()
-        updateCacheWindow(around: nextIndex)
+        if nextIndex < items.count {
+            updateCacheWindow(around: nextIndex)
+        }
     }
 
     // MARK: - UIScrollViewDelegate
@@ -668,17 +759,6 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         guard scrollView === collectionView, !items.isEmpty else { return }
-
-        // Detect deliberate swipe-left past the last photo to complete the batch cleanly.
-        let stride = view.bounds.width + Self.interPageSpacing
-        guard stride.isFinite, stride > 0 else { return }
-        let maxOffsetX = CGFloat(max(0, items.count - 1)) * stride
-        if currentIndex >= items.count - 1 && scrollView.contentOffset.x > maxOffsetX + 68 {
-            HapticService.impact(.light, enabled: hapticsEnabled)
-            onReachedEndOfBatch?()
-            return
-        }
-
         if !decelerate {
             settleCurrentPage(from: scrollView)
         }
@@ -700,13 +780,267 @@ final class PhotoPagerViewController: UIViewController, UICollectionViewDataSour
         guard stride.isFinite, stride > 0 else { return }
         let rawPage = scrollView.contentOffset.x / stride
         guard rawPage.isFinite else { return }
-        let settled = max(0, min(items.count - 1, Int(rawPage.rounded())))
+        let settled = max(0, min(items.count, Int(rawPage.rounded())))
 
-        updateCacheWindow(around: settled)
+        updateCacheWindow(around: min(settled, items.count - 1))
         guard settled != currentIndex else { return }
         stopAllVisibleLivePlayback()
         currentIndex = settled
         onIndexChanged?(settled)
+    }
+}
+
+// MARK: - Native Completion Page Cell (Zero SwiftUI Hosting, Exact 16pt Gutter)
+
+@MainActor
+private final class CompletionCardContentView: UIView {
+    private let cardSurface = UIView()
+    private let cardBorderLayer = CAShapeLayer()
+
+    private let normalStack = UIView()
+    private let checkmarkIcon = UIImageView()
+    private let titleLabel = UILabel()
+    private let subtitleLabel = UILabel()
+    private let trashButton = UIButton(type: .custom)
+    private let nextBatchButton = UIButton(type: .custom)
+    private let nextBatchGradient = CAGradientLayer()
+
+    private let autoAdvanceStack = UIView()
+    private let autoSpinner = UIActivityIndicatorView(style: .medium)
+    private let autoLabel = UILabel()
+
+    private var pendingTrashCount: Int = 0
+    private var isContinuousAutoAdvancing: Bool = false
+    private var hapticsEnabled: Bool = true
+    private var onOpenTrashSummary: (() -> Void)?
+    private var onDrawNextBatch: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setupViews()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupViews() {
+        backgroundColor = .black
+
+        cardSurface.backgroundColor = UIColor(red: 0.082, green: 0.082, blue: 0.106, alpha: 0.94)
+        cardSurface.layer.cornerRadius = 28
+        cardSurface.layer.shadowColor = UIColor.black.cgColor
+        cardSurface.layer.shadowOpacity = 0.45
+        cardSurface.layer.shadowRadius = 24
+        cardSurface.layer.shadowOffset = CGSize(width: 0, height: 12)
+        addSubview(cardSurface)
+
+        cardBorderLayer.fillColor = UIColor.clear.cgColor
+        cardBorderLayer.strokeColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        cardBorderLayer.lineWidth = 1.0
+        cardSurface.layer.addSublayer(cardBorderLayer)
+
+        cardSurface.addSubview(normalStack)
+
+        checkmarkIcon.image = UIImage(systemName: "checkmark.circle.fill")
+        checkmarkIcon.tintColor = UIColor(red: 0.651, green: 0.886, blue: 0.275, alpha: 1.0)
+        checkmarkIcon.contentMode = .scaleAspectFit
+        normalStack.addSubview(checkmarkIcon)
+
+        titleLabel.text = "本组完成"
+        titleLabel.font = .systemFont(ofSize: 26, weight: .bold)
+        titleLabel.textColor = .white
+        titleLabel.textAlignment = .center
+        normalStack.addSubview(titleLabel)
+
+        subtitleLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        subtitleLabel.textColor = UIColor.white.withAlphaComponent(0.68)
+        subtitleLabel.textAlignment = .center
+        normalStack.addSubview(subtitleLabel)
+
+        trashButton.layer.cornerRadius = 16
+        trashButton.clipsToBounds = true
+        trashButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .bold)
+        trashButton.addTarget(self, action: #selector(handleTrashTap), for: .touchUpInside)
+        trashButton.addTarget(self, action: #selector(handlePressDown(_:)), for: .touchDown)
+        trashButton.addTarget(self, action: #selector(handlePressUp(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        normalStack.addSubview(trashButton)
+
+        nextBatchButton.layer.cornerRadius = 16
+        nextBatchButton.clipsToBounds = true
+        nextBatchButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .bold)
+        nextBatchButton.setTitle("抽取下一组", for: .normal)
+        nextBatchButton.setTitleColor(.white, for: .normal)
+        nextBatchGradient.colors = [
+            UIColor(red: 0.353, green: 0.553, blue: 0.933, alpha: 1.0).cgColor,
+            UIColor(red: 0.357, green: 0.431, blue: 0.961, alpha: 1.0).cgColor
+        ]
+        nextBatchGradient.startPoint = CGPoint(x: 0, y: 0.5)
+        nextBatchGradient.endPoint = CGPoint(x: 1, y: 0.5)
+        nextBatchButton.layer.insertSublayer(nextBatchGradient, at: 0)
+        nextBatchButton.addTarget(self, action: #selector(handleNextBatchTap), for: .touchUpInside)
+        nextBatchButton.addTarget(self, action: #selector(handlePressDown(_:)), for: .touchDown)
+        nextBatchButton.addTarget(self, action: #selector(handlePressUp(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        normalStack.addSubview(nextBatchButton)
+
+        autoAdvanceStack.isHidden = true
+        cardSurface.addSubview(autoAdvanceStack)
+
+        autoSpinner.color = .white
+        autoSpinner.hidesWhenStopped = true
+        autoAdvanceStack.addSubview(autoSpinner)
+
+        autoLabel.text = "正在抽取下一组…"
+        autoLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        autoLabel.textColor = UIColor.white.withAlphaComponent(0.76)
+        autoLabel.textAlignment = .center
+        autoAdvanceStack.addSubview(autoLabel)
+    }
+
+    func configure(
+        categoryDisplayName: String,
+        totalCount: Int,
+        pendingTrashCount: Int,
+        isContinuousAutoAdvancing: Bool,
+        hapticsEnabled: Bool = true,
+        onOpenTrashSummary: (() -> Void)? = nil,
+        onDrawNextBatch: (() -> Void)? = nil
+    ) {
+        self.pendingTrashCount = pendingTrashCount
+        self.isContinuousAutoAdvancing = isContinuousAutoAdvancing
+        self.hapticsEnabled = hapticsEnabled
+        self.onOpenTrashSummary = onOpenTrashSummary
+        self.onDrawNextBatch = onDrawNextBatch
+
+        subtitleLabel.text = "\(categoryDisplayName) · 共 \(totalCount) 张"
+
+        let hasTrash = pendingTrashCount > 0
+        trashButton.setTitle(hasTrash ? "查看待删并确认 (\(pendingTrashCount))" : "查看待删并确认", for: .normal)
+        trashButton.setTitleColor(UIColor.white.withAlphaComponent(hasTrash ? 1.0 : 0.45), for: .normal)
+        trashButton.backgroundColor = hasTrash
+            ? UIColor(red: 0.949, green: 0.333, blue: 0.353, alpha: 1.0)
+            : UIColor.white.withAlphaComponent(0.10)
+        trashButton.isEnabled = hasTrash
+
+        normalStack.isHidden = isContinuousAutoAdvancing
+        autoAdvanceStack.isHidden = !isContinuousAutoAdvancing
+        if isContinuousAutoAdvancing {
+            autoSpinner.startAnimating()
+        } else {
+            autoSpinner.stopAnimating()
+        }
+
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let width = bounds.width
+        let height = bounds.height
+        guard width > 0, height > 0 else { return }
+
+        let safeInsets = safeAreaInsets
+        let horizontalMargin: CGFloat = 28
+        let cardWidth = min(max(0, width - horizontalMargin * 2), 380)
+        let innerPaddingH: CGFloat = 24
+        let contentWidth = max(0, cardWidth - innerPaddingH * 2)
+        let cardHeight: CGFloat = isContinuousAutoAdvancing ? 148 : 306
+
+        let availableTop = safeInsets.top + 48
+        let availableBottom = height - safeInsets.bottom - 88
+        let centerY = max(availableTop + cardHeight * 0.5, min(availableBottom - cardHeight * 0.5, height * 0.5))
+
+        cardSurface.frame = CGRect(
+            x: (width - cardWidth) * 0.5,
+            y: centerY - cardHeight * 0.5,
+            width: cardWidth,
+            height: cardHeight
+        )
+        cardBorderLayer.path = UIBezierPath(roundedRect: cardSurface.bounds, cornerRadius: 28).cgPath
+        cardSurface.layer.shadowPath = UIBezierPath(roundedRect: cardSurface.bounds, cornerRadius: 28).cgPath
+
+        normalStack.frame = cardSurface.bounds
+        checkmarkIcon.frame = CGRect(x: (cardWidth - 48) * 0.5, y: 30, width: 48, height: 48)
+        titleLabel.frame = CGRect(x: innerPaddingH, y: 86, width: contentWidth, height: 32)
+        subtitleLabel.frame = CGRect(x: innerPaddingH, y: 122, width: contentWidth, height: 20)
+
+        let buttonHeight: CGFloat = 52
+        trashButton.frame = CGRect(x: innerPaddingH, y: 162, width: contentWidth, height: buttonHeight)
+        nextBatchButton.frame = CGRect(x: innerPaddingH, y: 226, width: contentWidth, height: buttonHeight)
+        nextBatchGradient.frame = nextBatchButton.bounds
+
+        autoAdvanceStack.frame = cardSurface.bounds
+        autoSpinner.center = CGPoint(x: cardWidth * 0.5, y: 54)
+        autoLabel.frame = CGRect(x: innerPaddingH, y: 82, width: contentWidth, height: 24)
+    }
+
+    @objc private func handleTrashTap() {
+        guard pendingTrashCount > 0 else { return }
+        HapticService.impact(.medium, enabled: hapticsEnabled)
+        onOpenTrashSummary?()
+    }
+
+    @objc private func handleNextBatchTap() {
+        HapticService.impact(.light, enabled: hapticsEnabled)
+        onDrawNextBatch?()
+    }
+
+    @objc private func handlePressDown(_ sender: UIButton) {
+        UIView.animate(withDuration: 0.12) {
+            sender.transform = CGAffineTransform(scaleX: 0.97, y: 0.97)
+        }
+    }
+
+    @objc private func handlePressUp(_ sender: UIButton) {
+        UIView.animate(withDuration: 0.18, delay: 0, usingSpringWithDamping: 0.78, initialSpringVelocity: 0.2) {
+            sender.transform = .identity
+        }
+    }
+}
+
+@MainActor
+private final class CompletionPagerCell: UICollectionViewCell {
+    static let reuseID = "CompletionPagerCell"
+
+    private let contentCard = CompletionCardContentView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+        contentView.addSubview(contentCard)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let innerWidth = max(0, contentView.bounds.width - PhotoPagerViewController.interPageSpacing)
+        contentCard.frame = CGRect(x: 0, y: 0, width: innerWidth, height: contentView.bounds.height)
+    }
+
+    func configure(
+        categoryDisplayName: String,
+        totalCount: Int,
+        pendingTrashCount: Int,
+        isContinuousAutoAdvancing: Bool,
+        hapticsEnabled: Bool,
+        onOpenTrashSummary: @escaping () -> Void,
+        onDrawNextBatch: @escaping () -> Void
+    ) {
+        contentCard.configure(
+            categoryDisplayName: categoryDisplayName,
+            totalCount: totalCount,
+            pendingTrashCount: pendingTrashCount,
+            isContinuousAutoAdvancing: isContinuousAutoAdvancing,
+            hapticsEnabled: hapticsEnabled,
+            onOpenTrashSummary: onOpenTrashSummary,
+            onDrawNextBatch: onDrawNextBatch
+        )
     }
 }
 

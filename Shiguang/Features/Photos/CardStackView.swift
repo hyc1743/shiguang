@@ -20,6 +20,9 @@ struct CardStackView: View {
     let items: [MediaItem]
     let currentIndex: Int
     let batchID: UUID
+    let categoryDisplayName: String
+    let pendingTrashCount: Int
+    let isContinuousAutoAdvancing: Bool
     let displayScale: CGFloat
     let dataSaverMode: Bool
     let hapticsEnabled: Bool
@@ -33,7 +36,8 @@ struct CardStackView: View {
     let onIndexChanged: (Int) -> Void
     let onStageSizeChanged: (CGSize) -> Void
     let onDeleteCurrent: () -> Void
-    let onReachedEndOfBatch: () -> Void
+    let onOpenTrashSummary: () -> Void
+    let onDrawNextBatch: () -> Void
     let onToggleFavorite: (MediaItem) -> Void
     let onOpenDetail: (MediaItem) -> Void
     let onToggleZenMode: () -> Void
@@ -60,6 +64,9 @@ struct CardStackView: View {
                 items: items,
                 currentIndex: currentIndex,
                 batchID: batchID,
+                categoryDisplayName: categoryDisplayName,
+                pendingTrashCount: pendingTrashCount,
+                isContinuousAutoAdvancing: isContinuousAutoAdvancing,
                 displayScale: displayScale,
                 dataSaverMode: dataSaverMode,
                 hapticsEnabled: hapticsEnabled,
@@ -71,7 +78,8 @@ struct CardStackView: View {
                 onIndexChanged: onIndexChanged,
                 onStageSizeChanged: onStageSizeChanged,
                 onDeleteCurrent: onDeleteCurrent,
-                onReachedEndOfBatch: onReachedEndOfBatch,
+                onOpenTrashSummary: onOpenTrashSummary,
+                onDrawNextBatch: onDrawNextBatch,
                 onToggleFavorite: onToggleFavorite,
                 onOpenDetail: onOpenDetail,
                 onToggleZenMode: onToggleZenMode,

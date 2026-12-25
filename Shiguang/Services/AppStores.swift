@@ -23,6 +23,7 @@ final class SettingsStore: ObservableObject {
         static let videoFilterMode = "shiguang.settings.videoFilterMode"
         static let videoSortMode = "shiguang.settings.videoSortMode"
         static let suppressPostDeletePhotosPrompt = "shiguang.settings.suppressPostDeletePhotosPrompt"
+        static let hasCompletedOnboarding = "shiguang.settings.hasCompletedOnboarding"
     }
 
     private let defaults: UserDefaults
@@ -167,6 +168,13 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    @Published var hasCompletedOnboarding: Bool {
+        didSet {
+            guard !isRestoring else { return }
+            defaults.set(hasCompletedOnboarding, forKey: Keys.hasCompletedOnboarding)
+        }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -250,6 +258,15 @@ final class SettingsStore: ObservableObject {
         }
 
         self.suppressPostDeletePhotosPrompt = (defaults.object(forKey: Keys.suppressPostDeletePhotosPrompt) as? Bool) ?? false
+        self.hasCompletedOnboarding = (defaults.object(forKey: Keys.hasCompletedOnboarding) as? Bool) ?? false
+    }
+
+    func completeOnboarding() {
+        hasCompletedOnboarding = true
+    }
+
+    func resetOnboarding() {
+        hasCompletedOnboarding = false
     }
 
     func markAlbumUsed(_ id: String) {

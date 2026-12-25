@@ -58,8 +58,6 @@ struct PhotosDeckView: View {
     @State private var isLoadingBatch: Bool = false
     @State private var hasLoadedInitialBatch: Bool = false
     @State private var undoEvent: CardUndoEvent? = nil
-    @State private var showCompletionOverlay: Bool = false
-    @State private var completionTask: Task<Void, Never>? = nil
 
     private enum UndoAction {
         case deleted
@@ -186,7 +184,6 @@ struct PhotosDeckView: View {
         .onChange(of: flightPackService.isFlightModeActive) { isActive in
             liveStopSignal = UUID()
             autoAdvanceTask?.cancel()
-            completionTask?.cancel()
             batchLoadTask?.cancel()
             imageCache.clearAll()
             if !isActive && settingsStore.featureFlags.resumeProgressEnabled && tryRestorePersistedSession() {
@@ -284,7 +281,6 @@ struct PhotosDeckView: View {
             OrientationManager.shared.setLandscapeAllowed(false)
             imageCache.clearAll()
             toastTask?.cancel()
-            completionTask?.cancel()
             autoAdvanceTask?.cancel()
             batchLoadTask?.cancel()
         }
@@ -401,6 +397,17 @@ struct PhotosDeckView: View {
                     },
                     onManageLimitedLibrary: {
                         presentLimitedLibraryPicker()
+                    },
+                    onReplayOnboarding: {
+                        isZoomedIn = false
+                        isZenMode = false
+                        liveStopSignal = UUID()
+                        isLivePlaying = false
+                        OrientationManager.shared.setLandscapeAllowed(false)
+                        onImmersionChanged(false)
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            settingsStore.resetOnboarding()
+                        }
                     }
                 )
 
@@ -493,143 +500,67 @@ struct PhotosDeckView: View {
                 .padding(.horizontal, 24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ZStack {
-                if !showCompletionOverlay {
-                    CardStackView(
-                        imageCache: imageCache,
-                        photoService: photoService,
-                        flightPackService: flightPackService,
-                        items: batch,
-                        currentIndex: currentIndex,
-                        batchID: batchID,
-                        displayScale: displayScale,
-                        dataSaverMode: settingsStore.featureFlags.dataSaverMode,
-                        hapticsEnabled: settingsStore.hapticsEnabled,
-                        isLivePlaybackAllowed: isLivePlaybackAllowed,
-                        livePlayRequestSignal: livePlayRequestSignal,
-                        liveStopSignal: liveStopSignal,
-                        zoomRequestSignal: zoomRequestSignal,
-                        heartBurstTrigger: heartBurstTrigger,
-                        undoEvent: undoEvent,
-                        onIndexChanged: { newIndex in
-                            handlePagerIndexChanged(newIndex)
-                        },
-                        onStageSizeChanged: { size in
-                            lastStageSize = size
-                        },
-                        onDeleteCurrent: {
-                            handleDeleteCurrent()
-                        },
-                        onReachedEndOfBatch: {
-                            handleReachedEndOfBatch()
-                        },
-                        onToggleFavorite: { item in
-                            toggleFavorite(item: item)
-                        },
-                        onOpenDetail: { item in
-                            detailItem = item
-                        },
-                        onToggleZenMode: {
-                            toggleZenMode()
-                        },
-                        onZoomActiveChanged: { zoomed in
-                            handleZoomActiveChanged(zoomed)
-                        },
-                        onLivePlaybackStateChanged: { playing in
-                            if isLivePlaying != playing {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    isLivePlaying = playing
-                                }
-                            }
-                        },
-                        onLivePhotoUnavailable: { blockedByDataSaver in
-                            showToast(blockedByDataSaver ? "省流量模式下跳过云端实况" : "实况视频暂时无法加载")
-                        },
-                        onFlightLiveUnavailable: {
-                            showToast("飞行模式未离线动态")
-                        }
-                    )
-                }
-
-                if isBatchCompleted && showCompletionOverlay {
-                    batchCompletedCard
-                        .padding(.horizontal, 28)
-                        .transition(.scale(scale: 0.94).combined(with: .opacity))
-                }
-            }
-        }
-    }
-
-    private var batchCompletedCard: some View {
-        let hasTrash = trashStore.count > 0
-
-        return VStack(spacing: 24) {
-            VStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 46, weight: .semibold))
-                    .foregroundColor(DesignTokens.freedLime)
-
-                Text("本组完成")
-                    .font(.system(size: 26, weight: .bold))
-                    .foregroundColor(DesignTokens.textPrimary)
-
-                Text("\(selectedCategory.displayName) · 共 \(batch.count) 张")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(DesignTokens.textSecondary)
-            }
-
-            VStack(spacing: 12) {
-                Button {
-                    HapticService.impact(.medium, enabled: settingsStore.hapticsEnabled)
+            CardStackView(
+                imageCache: imageCache,
+                photoService: photoService,
+                flightPackService: flightPackService,
+                items: batch,
+                currentIndex: currentIndex,
+                batchID: batchID,
+                categoryDisplayName: selectedCategory.displayName,
+                pendingTrashCount: trashStore.count,
+                isContinuousAutoAdvancing: settingsStore.featureFlags.continuousReviewMode && !flightPackService.isFlightModeActive,
+                displayScale: displayScale,
+                dataSaverMode: settingsStore.featureFlags.dataSaverMode,
+                hapticsEnabled: settingsStore.hapticsEnabled,
+                isLivePlaybackAllowed: isLivePlaybackAllowed,
+                livePlayRequestSignal: livePlayRequestSignal,
+                liveStopSignal: liveStopSignal,
+                zoomRequestSignal: zoomRequestSignal,
+                heartBurstTrigger: heartBurstTrigger,
+                undoEvent: undoEvent,
+                onIndexChanged: { newIndex in
+                    handlePagerIndexChanged(newIndex)
+                },
+                onStageSizeChanged: { size in
+                    lastStageSize = size
+                },
+                onDeleteCurrent: {
+                    handleDeleteCurrent()
+                },
+                onOpenTrashSummary: {
                     onOpenTrashSummary("本组完成")
-                } label: {
-                    Text(hasTrash ? "查看待删并确认 (\(trashStore.count))" : "查看待删并确认")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.white.opacity(hasTrash ? 1.0 : 0.45))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 15)
-                        .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(hasTrash ? DesignTokens.destructiveRed : Color.white.opacity(0.10))
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(!hasTrash)
-
-                Button {
-                    HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                },
+                onDrawNextBatch: {
                     drawNewBatch(category: selectedCategory)
-                } label: {
-                    Text("抽取下一组")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 15)
-                        .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [DesignTokens.accentBlue, DesignTokens.accentIndigo],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                        )
+                },
+                onToggleFavorite: { item in
+                    toggleFavorite(item: item)
+                },
+                onOpenDetail: { item in
+                    detailItem = item
+                },
+                onToggleZenMode: {
+                    toggleZenMode()
+                },
+                onZoomActiveChanged: { zoomed in
+                    handleZoomActiveChanged(zoomed)
+                },
+                onLivePlaybackStateChanged: { playing in
+                    if isLivePlaying != playing {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            isLivePlaying = playing
+                        }
+                    }
+                },
+                onLivePhotoUnavailable: { blockedByDataSaver in
+                    showToast(blockedByDataSaver ? "省流量模式下跳过云端实况" : "实况视频暂时无法加载")
+                },
+                onFlightLiveUnavailable: {
+                    showToast("飞行模式未离线动态")
                 }
-                .buttonStyle(.plain)
-            }
+            )
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 32)
-        .background(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(DesignTokens.surface.opacity(0.94))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .stroke(DesignTokens.glassBorder, lineWidth: 1)
-                )
-        )
-        .shadow(color: .black.opacity(0.45), radius: 24, x: 0, y: 12)
     }
 
     private var emptyCategoryCard: some View {
@@ -743,7 +674,6 @@ struct PhotosDeckView: View {
     }
 
     private func drawNewBatch(category: MediaCategory, autoAdvance: Bool = false) {
-        completionTask?.cancel()
         autoAdvanceTask?.cancel()
         batchLoadTask?.cancel()
         batchLoadGeneration &+= 1
@@ -827,9 +757,7 @@ struct PhotosDeckView: View {
         undoStack.removeAll()
         batchViewedIDs.removeAll()
         undoEvent = nil
-        completionTask?.cancel()
         autoAdvanceTask?.cancel()
-        showCompletionOverlay = false
         hasLoadedInitialBatch = true
         isLoadingBatch = false
         onImmersionChanged(isZenMode)
@@ -903,7 +831,6 @@ struct PhotosDeckView: View {
         undoStack.removeAll()
         batchViewedIDs.removeAll()
         undoEvent = nil
-        showCompletionOverlay = false
         hasLoadedInitialBatch = true
         isLoadingBatch = false
 
@@ -957,7 +884,6 @@ struct PhotosDeckView: View {
 
         guard let item = currentItem else {
             isLivePlaying = false
-            completionTask?.cancel()
             autoAdvanceTask?.cancel()
             if isBatchCompleted {
                 if !flightPackService.isFlightModeActive {
@@ -973,26 +899,12 @@ struct PhotosDeckView: View {
                             }
                         }
                     }
-                } else {
-                    completionTask = Task {
-                        try? await Task.sleep(nanoseconds: 100_000_000)
-                        guard !Task.isCancelled else { return }
-                        await MainActor.run {
-                            if isBatchCompleted {
-                                withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                                    showCompletionOverlay = true
-                                }
-                            }
-                        }
-                    }
                 }
             }
             return
         }
 
-        completionTask?.cancel()
         autoAdvanceTask?.cancel()
-        showCompletionOverlay = false
 
         if !batchViewedIDs.contains(item.id) {
             batchViewedIDs.insert(item.id)
@@ -1116,11 +1028,11 @@ struct PhotosDeckView: View {
     }
 
     private func handlePagerIndexChanged(_ newIndex: Int) {
-        guard batch.indices.contains(newIndex), newIndex != currentIndex else { return }
+        guard newIndex >= 0, newIndex <= batch.count, newIndex != currentIndex else { return }
         let previousIndex = currentIndex
-        if newIndex > previousIndex, let prevItem = batch.indices.contains(previousIndex) ? batch[previousIndex] : nil {
-            undoStack.append(UndoRecord(item: prevItem, previousIndex: previousIndex, action: .skipped))
-        } else if newIndex < previousIndex {
+        if newIndex > previousIndex, batch.indices.contains(previousIndex) {
+            undoStack.append(UndoRecord(item: batch[previousIndex], previousIndex: previousIndex, action: .skipped))
+        } else if newIndex < previousIndex, batch.indices.contains(newIndex) {
             let targetID = batch[newIndex].id
             undoStack.removeAll { $0.item.id == targetID }
         }
@@ -1147,16 +1059,6 @@ struct PhotosDeckView: View {
         showToast("已加入待删")
     }
 
-    private func handleReachedEndOfBatch() {
-        guard !batch.isEmpty else { return }
-        if currentIndex < batch.count {
-            if let lastItem = currentItem {
-                undoStack.append(UndoRecord(item: lastItem, previousIndex: currentIndex, action: .skipped))
-            }
-            currentIndex = batch.count
-        }
-    }
-
     private func undoLastAction() {
         guard let record = undoStack.popLast(),
               let targetIndex = batch.firstIndex(where: { $0.id == record.item.id }) else {
@@ -1171,9 +1073,7 @@ struct PhotosDeckView: View {
         }
 
         HapticService.selection(enabled: settingsStore.hapticsEnabled)
-        completionTask?.cancel()
         autoAdvanceTask?.cancel()
-        showCompletionOverlay = false
         let direction: CardUndoDirection = record.action == .deleted ? .fromTop : .fromLeft
         currentIndex = targetIndex
         undoEvent = CardUndoEvent(id: UUID(), direction: direction)

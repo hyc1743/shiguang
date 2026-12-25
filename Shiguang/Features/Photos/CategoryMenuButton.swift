@@ -26,6 +26,7 @@ struct CategoryMenuButton: View {
     var onZoomCurrent: (() -> Void)? = nil
     var onOpenDetail: (() -> Void)? = nil
     var onManageLimitedLibrary: (() -> Void)? = nil
+    var onReplayOnboarding: (() -> Void)? = nil
 
     var body: some View {
         Menu {
@@ -143,6 +144,14 @@ struct CategoryMenuButton: View {
                     onOpenFlightMode()
                 } label: {
                     Label(isFlightModeActive ? "管理飞行模式" : "飞行模式", systemImage: "airplane")
+                }
+            }
+
+            if let onReplayOnboarding {
+                Button {
+                    onReplayOnboarding()
+                } label: {
+                    Label("新手引导", systemImage: "questionmark.circle")
                 }
             }
         } label: {

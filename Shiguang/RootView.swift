@@ -26,8 +26,12 @@ struct RootView: View {
     @State private var batchSummarySource: String? = nil
     @State private var pendingDeepLinkOnThisDay: Bool = false
 
+    private var isOnboardingVisible: Bool {
+        photoService.authorizationState.canReadAssets && !settingsStore.hasCompletedOnboarding
+    }
+
     private var isSuspendedByModal: Bool {
-        showBatchSummary || showBatchSizeSheet || showOnThisDaySheet || showFlightModeSheet
+        showBatchSummary || showBatchSizeSheet || showOnThisDaySheet || showFlightModeSheet || isOnboardingVisible
     }
 
     var body: some View {
@@ -44,6 +48,17 @@ struct RootView: View {
                 }
             case .authorized, .limited:
                 mainTabContent
+            }
+
+            if isOnboardingVisible {
+                OnboardingOverlayView {
+                    HapticService.notification(.success, enabled: settingsStore.hapticsEnabled)
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        settingsStore.completeOnboarding()
+                    }
+                }
+                .transition(.opacity)
+                .zIndex(100)
             }
         }
         .task {

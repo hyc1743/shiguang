@@ -1087,4 +1087,25 @@ final class CoreLogicTests: XCTestCase {
         let clamped = MediaCompressionResult(originalID: "a", createdID: "b", originalBytes: 300, compressedBytes: 500)
         XCTAssertEqual(clamped.savedBytes, 0)
     }
+
+    // MARK: - v2.5.0 Onboarding Tests
+
+    @MainActor
+    func testSettingsStoreOnboardingPersistenceAndReset() {
+        let store = SettingsStore(defaults: testDefaults)
+        XCTAssertFalse(store.hasCompletedOnboarding)
+
+        store.completeOnboarding()
+        XCTAssertTrue(store.hasCompletedOnboarding)
+        XCTAssertTrue(SettingsStore(defaults: testDefaults).hasCompletedOnboarding)
+
+        // resetDefaults must NOT clear hasCompletedOnboarding.
+        store.resetDefaults()
+        XCTAssertTrue(store.hasCompletedOnboarding)
+        XCTAssertTrue(SettingsStore(defaults: testDefaults).hasCompletedOnboarding)
+
+        store.resetOnboarding()
+        XCTAssertFalse(store.hasCompletedOnboarding)
+        XCTAssertFalse(SettingsStore(defaults: testDefaults).hasCompletedOnboarding)
+    }
 }
