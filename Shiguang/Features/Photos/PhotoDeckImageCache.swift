@@ -12,9 +12,12 @@ final class PhotoDeckImageCache: ObservableObject {
         let isLandscapeOrSquare: Bool
     }
 
-    @Published private(set) var entries: [String: CachedPhoto] = [:]
-    @Published private(set) var failedIDs: Set<String> = []
-    @Published private(set) var dataSaverBlockedIDs: Set<String> = []
+    var onImageReady: ((String, CachedPhoto) -> Void)?
+    var onImageFailed: ((String, Bool) -> Void)?
+
+    private(set) var entries: [String: CachedPhoto] = [:]
+    private(set) var failedIDs: Set<String> = []
+    private(set) var dataSaverBlockedIDs: Set<String> = []
 
     private var inFlightTasks: [String: Task<Void, Never>] = [:]
     private var allowOneTimeNetworkIDs: Set<String> = []
@@ -210,12 +213,14 @@ final class PhotoDeckImageCache: ObservableObject {
             guard let self, !Task.isCancelled, self.generation == activeGen else { return }
 
             guard let rawImage = loadedImage else {
+                let blocked = !isFlightActive && !allowNetwork
                 self.failedIDs.insert(itemID)
-                if !isFlightActive && !allowNetwork {
+                if blocked {
                     self.dataSaverBlockedIDs.insert(itemID)
                 } else {
                     self.dataSaverBlockedIDs.remove(itemID)
                 }
+                self.onImageFailed?(itemID, blocked)
                 return
             }
 
@@ -245,6 +250,7 @@ final class PhotoDeckImageCache: ObservableObject {
             self.failedIDs.remove(itemID)
             self.dataSaverBlockedIDs.remove(itemID)
             self.entries[itemID] = prepared
+            self.onImageReady?(itemID, prepared)
         }
 
         inFlightTasks[itemID] = task

@@ -34,14 +34,11 @@ struct PhotosDeckView: View {
     @State private var lastStageSize: CGSize = .zero
 
     @State private var isZenMode: Bool = false
-    @State private var isZoomOverlayActive: Bool = false
-    @State private var zoomItem: MediaItem? = nil
-    @State private var zoomImage: UIImage? = nil
-    @State private var zoomDismissOffset: CGFloat = 0
-    @State private var zoomLoadFailed: Bool = false
-    @State private var zoomRetryToken: Int = 0
-    @State private var zoomAllowOneTimeNetwork: Bool = false
+    @State private var isZoomedIn: Bool = false
+    @State private var isLivePlaying: Bool = false
+    @State private var livePlayRequestSignal: UUID? = nil
     @State private var liveStopSignal: UUID? = nil
+    @State private var zoomRequestSignal: UUID? = nil
 
     @State private var showScopeSheet: Bool = false
     @State private var albumPickerTarget: AlbumPickerPayload? = nil
@@ -113,7 +110,7 @@ struct PhotosDeckView: View {
     private var isLivePlaybackAllowed: Bool {
         isActiveTab &&
             !isSuspendedByModal &&
-            !isZoomOverlayActive &&
+            !isZoomedIn &&
             !showScopeSheet &&
             albumPickerTarget == nil &&
             scenePhase == .active &&
@@ -138,26 +135,11 @@ struct PhotosDeckView: View {
             Color.black
                 .ignoresSafeArea()
 
-            // Full-bleed edge-to-edge photo stage covering the entire physical screen.
-            GeometryReader { fullProxy in
-                let fullSize = fullProxy.size
-                deckStage(stageSize: fullSize)
-                    .frame(width: fullSize.width, height: fullSize.height)
-                    .onAppear {
-                        if lastStageSize != fullSize {
-                            lastStageSize = fullSize
-                            refreshCacheWindow(stageSize: fullSize)
-                        }
-                    }
-                    .onChange(of: fullSize) { newSize in
-                        lastStageSize = newSize
-                        refreshCacheWindow(stageSize: newSize)
-                    }
-            }
-            .ignoresSafeArea()
+            deckStage
+                .ignoresSafeArea()
 
-            // Minimal top safe-area chrome (hidden completely in Zen Mode & Zoom overlay).
-            if !isZenMode && !isZoomOverlayActive {
+            // Minimal top safe-area chrome (auto-hidden in Zen Mode and during pinch zoom).
+            if !isZenMode && !isZoomedIn {
                 VStack(spacing: 0) {
                     topChrome
                     Spacer(minLength: 0)
@@ -166,7 +148,7 @@ struct PhotosDeckView: View {
                 .zIndex(20)
             }
 
-            if let toastMessage, !isZoomOverlayActive {
+            if let toastMessage, !isZoomedIn {
                 VStack {
                     Spacer()
                     Text(toastMessage)
@@ -188,12 +170,6 @@ struct PhotosDeckView: View {
                 .allowsHitTesting(false)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .zIndex(40)
-            }
-
-            if isZoomOverlayActive, let item = zoomItem {
-                zoomOverlay(for: item)
-                    .transition(.opacity)
-                    .zIndex(60)
             }
         }
         .task {
@@ -244,20 +220,22 @@ struct PhotosDeckView: View {
         .onChange(of: isLivePlaybackAllowed) { allowed in
             if !allowed {
                 liveStopSignal = UUID()
+                isLivePlaying = false
             }
         }
         .onChange(of: isActiveTab) { active in
             if !active {
-                if isZoomOverlayActive {
-                    exitZoomOverlay()
+                if isZoomedIn {
+                    isZoomedIn = false
                 }
                 if isZenMode {
                     isZenMode = false
-                    onImmersionChanged(false)
                 }
+                onImmersionChanged(false)
                 OrientationManager.shared.setLandscapeAllowed(false)
                 autoAdvanceTask?.cancel()
                 liveStopSignal = UUID()
+                isLivePlaying = false
                 imageCache.clearAll()
             } else {
                 if batch.isEmpty && !isLoadingBatch && photoService.authorizationState.canReadAssets {
@@ -414,8 +392,8 @@ struct PhotosDeckView: View {
                         convertLiveToStill(item: item)
                     },
                     onZoomCurrent: {
-                        guard let item = currentItem else { return }
-                        enterZoomOverlay(for: item)
+                        guard currentItem != nil else { return }
+                        zoomRequestSignal = UUID()
                     },
                     onOpenDetail: {
                         guard let item = currentItem else { return }
@@ -425,6 +403,33 @@ struct PhotosDeckView: View {
                         presentLimitedLibraryPicker()
                     }
                 )
+
+                // Subtle Apple-Photos-style Live Photo pill ONLY on Live Photos.
+                if let item = currentItem, item.isLivePhoto {
+                    Button {
+                        HapticService.impact(.light, enabled: settingsStore.hapticsEnabled)
+                        if isLivePlaying {
+                            liveStopSignal = UUID()
+                        } else {
+                            livePlayRequestSignal = UUID()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "livephoto")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(isLivePlaying ? Color(hex: 0xFFB84D) : .white.opacity(0.92))
+                            Text(isLivePlaying ? "播放中" : "实况")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.95))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .glassCapsule()
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity)
+                    .accessibilityLabel(isLivePlaying ? "停止播放实况照片" : "播放实况照片")
+                }
 
                 Spacer(minLength: 4)
 
@@ -473,7 +478,7 @@ struct PhotosDeckView: View {
     }
 
     @ViewBuilder
-    private func deckStage(stageSize: CGSize) -> some View {
+    private var deckStage: some View {
         if isLoadingBatch && batch.isEmpty {
             VStack(spacing: 14) {
                 ProgressView()
@@ -492,24 +497,31 @@ struct PhotosDeckView: View {
                 if !showCompletionOverlay {
                     CardStackView(
                         imageCache: imageCache,
+                        photoService: photoService,
+                        flightPackService: flightPackService,
                         items: batch,
                         currentIndex: currentIndex,
                         batchID: batchID,
-                        stageSize: stageSize,
                         displayScale: displayScale,
-                        isLivePlaybackAllowed: isLivePlaybackAllowed,
-                        liveStopSignal: liveStopSignal,
-                        heartBurstTrigger: heartBurstTrigger,
+                        dataSaverMode: settingsStore.featureFlags.dataSaverMode,
                         hapticsEnabled: settingsStore.hapticsEnabled,
+                        isLivePlaybackAllowed: isLivePlaybackAllowed,
+                        livePlayRequestSignal: livePlayRequestSignal,
+                        liveStopSignal: liveStopSignal,
+                        zoomRequestSignal: zoomRequestSignal,
+                        heartBurstTrigger: heartBurstTrigger,
                         undoEvent: undoEvent,
+                        onIndexChanged: { newIndex in
+                            handlePagerIndexChanged(newIndex)
+                        },
+                        onStageSizeChanged: { size in
+                            lastStageSize = size
+                        },
                         onDeleteCurrent: {
                             handleDeleteCurrent()
                         },
-                        onSkipNext: {
-                            handleSkipNext()
-                        },
-                        onGoPrevious: {
-                            handleGoPrevious()
+                        onReachedEndOfBatch: {
+                            handleReachedEndOfBatch()
                         },
                         onToggleFavorite: { item in
                             toggleFavorite(item: item)
@@ -520,19 +532,15 @@ struct PhotosDeckView: View {
                         onToggleZenMode: {
                             toggleZenMode()
                         },
-                        onEnterZoom: { item in
-                            enterZoomOverlay(for: item)
+                        onZoomActiveChanged: { zoomed in
+                            handleZoomActiveChanged(zoomed)
                         },
-                        onRetryItem: { item, overrideDataSaver in
-                            imageCache.retry(
-                                item: item,
-                                overrideDataSaver: overrideDataSaver,
-                                stageSize: stageSize,
-                                displayScale: displayScale,
-                                photoService: photoService,
-                                flightPackService: flightPackService,
-                                dataSaverMode: settingsStore.featureFlags.dataSaverMode
-                            )
+                        onLivePlaybackStateChanged: { playing in
+                            if isLivePlaying != playing {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    isLivePlaying = playing
+                                }
+                            }
                         },
                         onLivePhotoUnavailable: { blockedByDataSaver in
                             showToast(blockedByDataSaver ? "省流量模式下跳过云端实况" : "实况视频暂时无法加载")
@@ -549,7 +557,6 @@ struct PhotosDeckView: View {
                         .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
             }
-            .frame(width: stageSize.width, height: stageSize.height)
         }
     }
 
@@ -724,94 +731,6 @@ struct PhotosDeckView: View {
         )
     }
 
-    private func zoomOverlay(for item: MediaItem) -> some View {
-        let dragFade = max(0.0, 1.0 - Double(zoomDismissOffset / 320.0))
-        let dragScale = max(0.86, 1.0 - zoomDismissOffset / 1600.0)
-
-        return ZStack {
-            Color.black
-                .opacity(dragFade)
-                .ignoresSafeArea()
-
-            if let displayImage = zoomImage ?? imageCache.image(for: item.id) {
-                ZoomableImageView(
-                    image: displayImage,
-                    imageID: item.id,
-                    onSingleTap: {
-                        exitZoomOverlay()
-                    },
-                    onDismissDragChanged: { offset in
-                        if offset == 0 {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                zoomDismissOffset = 0
-                            }
-                        } else {
-                            zoomDismissOffset = offset
-                        }
-                    },
-                    onDismiss: {
-                        exitZoomOverlay()
-                    }
-                )
-                .scaleEffect(dragScale)
-                .offset(y: zoomDismissOffset)
-                .ignoresSafeArea()
-            } else if zoomLoadFailed {
-                let blockedByDataSaver = settingsStore.featureFlags.dataSaverMode && !zoomAllowOneTimeNetwork && !flightPackService.isFlightModeActive
-                VStack(spacing: 14) {
-                    Image(systemName: blockedByDataSaver ? "icloud.and.arrow.down" : "icloud.slash")
-                        .font(.system(size: 40, weight: .light))
-                        .foregroundColor(DesignTokens.textSecondary)
-                    Text(blockedByDataSaver ? "省流量模式 · 未自动下载" : "高清图加载失败，轻点重试")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(DesignTokens.textSecondary)
-                    if blockedByDataSaver {
-                        Text("轻点仅下载此高清原图")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(DesignTokens.accentBlue)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    HapticService.selection(enabled: settingsStore.hapticsEnabled)
-                    if blockedByDataSaver {
-                        zoomAllowOneTimeNetwork = true
-                    }
-                    zoomLoadFailed = false
-                    zoomRetryToken &+= 1
-                }
-            } else {
-                ProgressView()
-                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                    .scaleEffect(1.1)
-            }
-
-            VStack {
-                HStack {
-                    Spacer()
-                    Button {
-                        exitZoomOverlay()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-                            .glassCircle(size: 36)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("退出放大预览")
-                    .padding(.trailing, 16)
-                    .padding(.top, 10)
-                }
-                Spacer()
-            }
-            .opacity(dragFade)
-        }
-        .task(id: "\(item.id)-\(zoomRetryToken)") {
-            await loadHighResolutionZoomImage(for: item)
-        }
-    }
-
     // MARK: - Batch Management
 
     private func handleFilterRuleChanged() {
@@ -830,6 +749,9 @@ struct PhotosDeckView: View {
         batchLoadGeneration &+= 1
         let generation = batchLoadGeneration
         isLoadingBatch = true
+        isLivePlaying = false
+        isZoomedIn = false
+        OrientationManager.shared.setLandscapeAllowed(false)
 
         if flightPackService.isFlightModeActive {
             var offlineItems = flightPackService.photoItems(in: photoService, excluding: trashStore.idSet)
@@ -910,6 +832,7 @@ struct PhotosDeckView: View {
         showCompletionOverlay = false
         hasLoadedInitialBatch = true
         isLoadingBatch = false
+        onImmersionChanged(isZenMode)
 
         if !sampled.isEmpty {
             refreshCacheWindow()
@@ -1016,13 +939,12 @@ struct PhotosDeckView: View {
         }
     }
 
-    private func refreshCacheWindow(stageSize: CGSize? = nil) {
-        let size = stageSize ?? lastStageSize
+    private func refreshCacheWindow() {
         guard !batch.isEmpty, isActiveTab else { return }
         imageCache.updateWindow(
             items: batch,
             currentIndex: currentIndex,
-            stageSize: size,
+            stageSize: lastStageSize,
             displayScale: displayScale,
             photoService: photoService,
             flightPackService: flightPackService,
@@ -1034,6 +956,7 @@ struct PhotosDeckView: View {
         refreshCacheWindow()
 
         guard let item = currentItem else {
+            isLivePlaying = false
             completionTask?.cancel()
             autoAdvanceTask?.cancel()
             if isBatchCompleted {
@@ -1052,7 +975,7 @@ struct PhotosDeckView: View {
                     }
                 } else {
                     completionTask = Task {
-                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        try? await Task.sleep(nanoseconds: 100_000_000)
                         guard !Task.isCancelled else { return }
                         await MainActor.run {
                             if isBatchCompleted {
@@ -1150,10 +1073,6 @@ struct PhotosDeckView: View {
         } else {
             batch = newBatch
         }
-
-        if let activeZoom = zoomItem, !validIDs.contains(activeZoom.id) {
-            exitZoomOverlay()
-        }
     }
 
     private func estimateAndStoreSize(for item: MediaItem) {
@@ -1180,7 +1099,32 @@ struct PhotosDeckView: View {
         withAnimation(.easeInOut(duration: 0.22)) {
             isZenMode.toggle()
         }
-        onImmersionChanged(isZenMode)
+        onImmersionChanged(isZenMode || isZoomedIn)
+    }
+
+    private func handleZoomActiveChanged(_ zoomed: Bool) {
+        guard isZoomedIn != zoomed else { return }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            isZoomedIn = zoomed
+        }
+        if zoomed && settingsStore.featureFlags.landscapeViewerEnabled {
+            OrientationManager.shared.setLandscapeAllowed(true)
+        } else {
+            OrientationManager.shared.setLandscapeAllowed(false)
+        }
+        onImmersionChanged(isZenMode || zoomed)
+    }
+
+    private func handlePagerIndexChanged(_ newIndex: Int) {
+        guard batch.indices.contains(newIndex), newIndex != currentIndex else { return }
+        let previousIndex = currentIndex
+        if newIndex > previousIndex, let prevItem = batch.indices.contains(previousIndex) ? batch[previousIndex] : nil {
+            undoStack.append(UndoRecord(item: prevItem, previousIndex: previousIndex, action: .skipped))
+        } else if newIndex < previousIndex {
+            let targetID = batch[newIndex].id
+            undoStack.removeAll { $0.item.id == targetID }
+        }
+        currentIndex = newIndex
     }
 
     private func handleDeleteCurrent() {
@@ -1203,20 +1147,14 @@ struct PhotosDeckView: View {
         showToast("已加入待删")
     }
 
-    private func handleSkipNext() {
-        guard let item = currentItem else { return }
-        undoStack.append(UndoRecord(item: item, previousIndex: currentIndex, action: .skipped))
-        currentIndex += 1
-    }
-
-    private func handleGoPrevious() {
-        guard currentIndex > 0 else { return }
-        let targetIndex = currentIndex - 1
-        if batch.indices.contains(targetIndex) {
-            let targetID = batch[targetIndex].id
-            undoStack.removeAll { $0.item.id == targetID }
+    private func handleReachedEndOfBatch() {
+        guard !batch.isEmpty else { return }
+        if currentIndex < batch.count {
+            if let lastItem = currentItem {
+                undoStack.append(UndoRecord(item: lastItem, previousIndex: currentIndex, action: .skipped))
+            }
+            currentIndex = batch.count
         }
-        currentIndex = targetIndex
     }
 
     private func undoLastAction() {
@@ -1337,76 +1275,6 @@ struct PhotosDeckView: View {
                     }
                 }
             }
-        }
-    }
-
-    private func enterZoomOverlay(for item: MediaItem) {
-        liveStopSignal = UUID()
-        zoomItem = item
-        zoomImage = imageCache.image(for: item.id)
-        zoomDismissOffset = 0
-        zoomLoadFailed = false
-        zoomAllowOneTimeNetwork = false
-        zoomRetryToken = 0
-        if settingsStore.featureFlags.landscapeViewerEnabled {
-            OrientationManager.shared.setLandscapeAllowed(true)
-        }
-        withAnimation(.easeInOut(duration: 0.2)) {
-            isZoomOverlayActive = true
-        }
-        onImmersionChanged(true)
-    }
-
-    private func exitZoomOverlay() {
-        OrientationManager.shared.setLandscapeAllowed(false)
-        withAnimation(.easeInOut(duration: 0.2)) {
-            isZoomOverlayActive = false
-            zoomDismissOffset = 0
-        }
-        onImmersionChanged(isZenMode)
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 220_000_000)
-            if !isZoomOverlayActive {
-                zoomItem = nil
-                zoomImage = nil
-                zoomLoadFailed = false
-                zoomAllowOneTimeNetwork = false
-            }
-        }
-    }
-
-    private func loadHighResolutionZoomImage(for item: MediaItem) async {
-        if flightPackService.isFlightModeActive || flightPackService.containsEntry(id: item.id),
-           let localImage = await flightPackService.loadLocalImage(for: item.id) {
-            guard !Task.isCancelled, zoomItem?.id == item.id else { return }
-            zoomImage = localImage
-            zoomLoadFailed = false
-            return
-        }
-
-        let safeScale = (displayScale.isFinite && displayScale > 0) ? displayScale : 3.0
-        let safeW = (lastStageSize.width.isFinite && lastStageSize.width > 0) ? lastStageSize.width : 390
-        let safeH = (lastStageSize.height.isFinite && lastStageSize.height > 0) ? lastStageSize.height : 844
-        let target = CGSize(
-            width: min(max(safeW * safeScale * 2.0, 1600), 2800),
-            height: min(max(safeH * safeScale * 2.0, 1600), 2800)
-        )
-        let allowNetwork = !flightPackService.isFlightModeActive && (!settingsStore.featureFlags.dataSaverMode || zoomAllowOneTimeNetwork)
-        let highRes = await photoService.requestImage(
-            for: item.asset,
-            targetSize: target,
-            contentMode: .aspectFit,
-            allowNetwork: allowNetwork
-        )
-        guard !Task.isCancelled, zoomItem?.id == item.id else { return }
-        if let highRes {
-            if allowNetwork {
-                photoService.markAssetLocallyAvailable(item.id)
-            }
-            zoomImage = highRes
-            zoomLoadFailed = false
-        } else if zoomImage == nil && imageCache.image(for: item.id) == nil {
-            zoomLoadFailed = true
         }
     }
 

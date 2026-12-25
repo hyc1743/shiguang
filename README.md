@@ -8,12 +8,17 @@
 
 前往 GitHub [Releases](../../releases) 下载全功能未签名安装包：
 
-- **`Shiguang-v2.3.0.ipa`**（全功能版，含「那年今日」桌面小组件 Extension，使用 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore 等工具自签安装）。
+- **`Shiguang-v2.4.0.ipa`**（全功能版，含「那年今日」桌面小组件 Extension，使用 SideStore / AltStore / Sideloadly / Feather / ESign / TrollStore 等工具自签安装）。
 - 系统要求：**iOS 16.0 及以上**（`arm64`）。
 
 ## 核心功能（全部模块可自由开关）
 
-### 最新增强（v2.3.0 极简沉浸 & 120Hz 丝滑滑动）
+### 最新增强（v2.4.0 系统相册同款 UIKit 120Hz 切图 & 实况标记）
+- **原生 UIKit `UICollectionView` 横向分页引擎**：左右翻页直接走 `UIScrollView` Render Server 合成层，带 **`16pt` 纯黑页间距**、物理减速惯性与随时接住/反向拉回手感，零 SwiftUI 帧级 diff。
+- **内嵌原生 `UIScrollView` 双指缩放**：当前页内直接 1×–5× 缩放（横屏自动解锁），无需跳转弹层。
+- **极简 `◎ 实况` 标记**：仅在 Live Photo 时于顶部安全区显示，播放中切换为「播放中」，纯享模式同步隐藏，轻点或长按即可播放。
+
+### 此前增强（v2.3.0 极简沉浸 & 120Hz 预解码）
 - **真全屏铺满浏览**：照片无边框、无圆角、无留白、无阴影，直接铺满整个屏幕（竖图 `.scaledToFill()`，横图/截图采用预生成轻量柔光背景 + 清晰居中展示）。
 - **零按钮纯净画面**：移除所有遮挡照片的右侧按钮栈、角标徽章、底部文字与提示条；低频操作统一收纳至左上角极简半透明菜单，单击照片可隐藏全部界面进入纯享模式。
 - **丝滑度重构**：新增 `PhotoDeckImageCache` 后台预加载 + `preparingForDisplay()` GPU 预解码，移除巨型实时高斯模糊背景与拖拽中重建视图，改用常驻三槽位（`上一张 / 当前 / 下一张`）水平分页引擎。
