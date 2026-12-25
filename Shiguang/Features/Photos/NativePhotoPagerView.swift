@@ -1415,7 +1415,7 @@ private final class PhotoPagerCell: UICollectionViewCell, UIScrollViewDelegate, 
         dragPill.alpha = p > 0.08 ? p : 0
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer === verticalPanGesture, let pan = gestureRecognizer as? UIPanGestureRecognizer {
             guard !isDeleteAnimating,
                   zoomScrollView.zoomScale <= 1.01,
@@ -1437,7 +1437,7 @@ private final class PhotoPagerCell: UICollectionViewCell, UIScrollViewDelegate, 
             return cachedPhoto != nil
         }
 
-        return true
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     func gestureRecognizer(
